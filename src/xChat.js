@@ -515,7 +515,7 @@ class XChatEngine {
     }
 
     // เข้ารหัสและอัปโหลดไฟล์แต่ละชิ้นก่อนส่งข้อความ
-    const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB ต่อชิ้น
+    const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB ต่อชิ้น (รองรับทั้ง JSON base64 และ multipart)
     for (const item of preparedUploads) {
       const encryptedBytes = this.chat.encryptFile({
         file: item.bytes,

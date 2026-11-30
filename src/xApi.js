@@ -29,6 +29,7 @@ class XApiClient {
     this.clientId = clientId;
     this.clientSecret = clientSecret;
     this.onTokenRefresh = onTokenRefresh;
+    this.chatMediaAppendMode = null;
   }
 
   hasOAuth2() {
@@ -328,30 +329,133 @@ class XApiClient {
     if (this.hasOAuth2() && !this.oauth2AccessToken && this.oauth2RefreshToken) {
       await this.refreshOAuth2Token();
     }
-    const authHeader = this.hasOAuth2()
-      ? `Bearer ${this.oauth2AccessToken}`
-      : this.buildOAuthHeader("POST", baseUrl, {});
 
-    const form = new FormData();
-    form.append("conversation_id", conversationId);
-    form.append("media_hash_key", mediaHashKey);
-    form.append("segment_index", String(segmentIndex));
-    form.append(
-      "media",
-      new Blob([chunkBytes], { type: "application/octet-stream" }),
-      "chunk.bin"
-    );
+    const base64Media = Buffer.from(chunkBytes).toString("base64");
 
-    const res = await fetch(baseUrl, {
-      method: "POST",
-      headers: { Authorization: authHeader },
-      body: form,
-    });
-    const text = await res.text();
-    if (!res.ok) {
-      throw new Error(`Append media chunk error (${res.status}): ${text}`);
+    const strategies = [
+      {
+        name: "json_base64_0based",
+        run: async () => {
+          const authHeader = this.hasOAuth2()
+            ? `Bearer ${this.oauth2AccessToken}`
+            : this.buildOAuthHeader("POST", baseUrl, {});
+          return fetch(baseUrl, {
+            method: "POST",
+            headers: {
+              Authorization: authHeader,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              conversation_id: conversationId,
+              media_hash_key: mediaHashKey,
+              segment_index: Number(segmentIndex),
+              media: base64Media,
+            }),
+          });
+        },
+      },
+      {
+        name: "json_base64_1based",
+        run: async () => {
+          const authHeader = this.hasOAuth2()
+            ? `Bearer ${this.oauth2AccessToken}`
+            : this.buildOAuthHeader("POST", baseUrl, {});
+          return fetch(baseUrl, {
+            method: "POST",
+            headers: {
+              Authorization: authHeader,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              conversation_id: conversationId,
+              media_hash_key: mediaHashKey,
+              segment_index: Number(segmentIndex) + 1,
+              media: base64Media,
+            }),
+          });
+        },
+      },
+      {
+        name: "multipart_query_params",
+        run: async () => {
+          const queryParams = {
+            conversation_id: conversationId,
+            media_hash_key: mediaHashKey,
+            segment_index: String(segmentIndex),
+          };
+          const authHeader = this.hasOAuth2()
+            ? `Bearer ${this.oauth2AccessToken}`
+            : this.buildOAuthHeader("POST", baseUrl, queryParams);
+          const qs = Object.entries(queryParams)
+            .map(([k, v]) => `${pctEncode(k)}=${pctEncode(v)}`)
+            .join("&");
+          const form = new FormData();
+          form.append(
+            "media",
+            new Blob([chunkBytes], { type: "application/octet-stream" }),
+            "chunk.bin"
+          );
+          return fetch(`${baseUrl}?${qs}`, {
+            method: "POST",
+            headers: { Authorization: authHeader },
+            body: form,
+          });
+        },
+      },
+      {
+        name: "multipart_part_id",
+        run: async () => {
+          const authHeader = this.hasOAuth2()
+            ? `Bearer ${this.oauth2AccessToken}`
+            : this.buildOAuthHeader("POST", baseUrl, {});
+          const form = new FormData();
+          form.append("conversation_id", conversationId);
+          form.append("media_hash_key", mediaHashKey);
+          form.append("part_id", String(Number(segmentIndex) + 1));
+          form.append(
+            "media",
+            new Blob([chunkBytes], { type: "application/octet-stream" }),
+            "chunk.bin"
+          );
+          return fetch(baseUrl, {
+            method: "POST",
+            headers: { Authorization: authHeader },
+            body: form,
+          });
+        },
+      },
+    ];
+
+    // ถ้าเคยจำ mode ที่ใช้ได้แล้ว ให้ลอง mode นั้นก่อน
+    const ordered = this.chatMediaAppendMode
+      ? [
+          ...strategies.filter((s) => s.name === this.chatMediaAppendMode),
+          ...strategies.filter((s) => s.name !== this.chatMediaAppendMode),
+        ]
+      : strategies;
+
+    const errors = [];
+    for (const strat of ordered) {
+      const res = await strat.run();
+      const text = await res.text();
+      if (res.ok) {
+        if (this.chatMediaAppendMode !== strat.name) {
+          this.chatMediaAppendMode = strat.name;
+          console.log(`[UTWO-DM] X Chat Media Append สำเร็จ (${strat.name})`);
+        }
+        try {
+          return text ? JSON.parse(text) : {};
+        } catch {
+          return {};
+        }
+      }
+      errors.push(`${strat.name}:${res.status}:${text.slice(0, 120)}`);
+      if (res.status !== 400 && res.status !== 415 && res.status !== 422) {
+        break;
+      }
     }
-    return text ? JSON.parse(text) : {};
+
+    throw new Error(`Append media chunk failed [${errors.join(" | ")}]`);
   }
 
   async finalizeChatMediaUpload(

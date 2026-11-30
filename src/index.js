@@ -593,11 +593,32 @@ async function pollXChat(guild) {
         }
 
         const prevMarker = store.getConvNewestEvent(conv.id);
-        // ถ้าเป็นห้องใหม่ที่ไม่เคยมีใน state มาก่อน ให้ส่งเฉพาะข้อความล่าสุดของห้องนั้น (ไม่สแปมประวัติเก่า 25 ข้อความ)
-        const unseen = messages.filter(
+        let unseen = messages.filter(
           (m) => !store.hasProcessed(m.id) && !store.hasProcessed(m.sequenceId)
         );
-        const toSend = !prevMarker && unseen.length > 3 ? unseen.slice(-3) : unseen;
+
+        // กรองเอาเฉพาะข้อความที่ใหม่กว่า prevMarker จริงๆ (ไม่ดึงประวัติเก่าก่อนเปิดบอทมาด้วย)
+        if (prevMarker) {
+          const markerIdx = unseen.findIndex(
+            (m) => m.id === prevMarker || m.sequenceId === prevMarker
+          );
+          if (markerIdx >= 0) {
+            unseen = unseen.slice(markerIdx + 1);
+          } else if (/^\d+$/.test(prevMarker)) {
+            const prevBig = BigInt(prevMarker);
+            unseen = unseen.filter((m) => {
+              const candidate = /^\d+$/.test(m.sequenceId)
+                ? m.sequenceId
+                : /^\d+$/.test(m.id)
+                  ? m.id
+                  : null;
+              return candidate ? BigInt(candidate) > prevBig : true;
+            });
+          }
+        }
+
+        // ถ้าเป็นห้องใหม่ที่เพิ่งโผล่มาครั้งแรก ส่งเฉพาะข้อความล่าสุดไม่เกิน 1-2 ข้อความ
+        const toSend = !prevMarker && unseen.length > 2 ? unseen.slice(-2) : unseen;
 
         for (const msg of toSend) {
           await dispatchIncomingMessage(guild, { conv, msg, includesUsers });
@@ -605,8 +626,8 @@ async function pollXChat(guild) {
           if (msg.sequenceId) store.markProcessed(msg.sequenceId);
         }
 
-        // บันทึกข้อความอื่น ๆ ในรอบนี้ด้วย
-        for (const msg of unseen) {
+        // บันทึกข้อความทั้งหมดที่เห็นในรอบนี้กันส่งซ้ำ
+        for (const msg of messages) {
           store.markProcessed(msg.id);
           if (msg.sequenceId) store.markProcessed(msg.sequenceId);
         }

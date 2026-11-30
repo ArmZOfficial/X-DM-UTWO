@@ -12,9 +12,11 @@ function createDefaultState() {
     categoryId: null,
     guideChannelId: null,
     processedIds: {},
+    convNewestEvent: {},
     convToChannel: {},
     channelToConv: {},
     users: {},
+    oauth2: null,
   };
 }
 
@@ -143,6 +145,35 @@ class StateStore {
       delete this.state.convToChannel[convId];
     }
     delete this.state.channelToConv[channelId];
+    this.save();
+  }
+
+  getConvNewestEvent(convId) {
+    return (this.state.convNewestEvent && this.state.convNewestEvent[convId]) || null;
+  }
+
+  setConvNewestEvent(convId, eventId) {
+    if (!this.state.convNewestEvent) this.state.convNewestEvent = {};
+    this.state.convNewestEvent[convId] = String(eventId || "");
+    this.save();
+  }
+
+  setManyConvNewestEvents(pairs) {
+    if (!this.state.convNewestEvent) this.state.convNewestEvent = {};
+    for (const [convId, eventId] of pairs) {
+      if (convId && eventId) {
+        this.state.convNewestEvent[convId] = String(eventId);
+      }
+    }
+    this.save();
+  }
+
+  getOAuth2Tokens() {
+    return this.state.oauth2 || null;
+  }
+
+  setOAuth2Tokens(tokens) {
+    this.state.oauth2 = { ...tokens, updatedAt: Date.now() };
     this.save();
   }
 }

@@ -9,6 +9,7 @@ const {
   Events,
 } = require("discord.js");
 const { XApiClient } = require("./xApi");
+const { XChatEngine } = require("./xChat");
 const { StateStore } = require("./store");
 
 // ================= อ่านและตรวจสอบค่า .env =================
@@ -24,32 +25,56 @@ const CONFIG = {
   categoryId: cleanId(process.env.DISCORD_CATEGORY_ID),
   mentionRoleId: cleanId(process.env.MENTION_ROLE_ID),
 
+  // OAuth 1.0a keys
   xConsumerKey: String(process.env.X_CONSUMER_KEY || "").trim(),
   xConsumerSecret: String(process.env.X_CONSUMER_SECRET || "").trim(),
   xAccessToken: String(process.env.X_ACCESS_TOKEN || "").trim(),
   xAccessTokenSecret: String(process.env.X_ACCESS_TOKEN_SECRET || "").trim(),
 
+  // OAuth 2.0 keys (ทางเลือก ถ้า X Chat API ต้องใช้ OAuth 2.0 User Context)
+  xClientId: String(process.env.X_CLIENT_ID || "").trim(),
+  xClientSecret: String(process.env.X_CLIENT_SECRET || "").trim(),
+  xOAuth2AccessToken: String(process.env.X_OAUTH2_ACCESS_TOKEN || "").trim(),
+  xOAuth2RefreshToken: String(process.env.X_OAUTH2_REFRESH_TOKEN || "").trim(),
+
+  // รหัส PIN ของ X Chat สำหรับถอดรหัสอ่านแชทและเข้ารหัสส่งตอบกลับ
+  xChatPin: String(process.env.X_CHAT_PIN || "").trim(),
+
   pollIntervalSec: Math.max(Number(process.env.POLL_INTERVAL_SEC) || 70, 65),
-  maxDmResults: Math.min(Math.max(Number(process.env.MAX_DM_RESULTS) || 10, 1), 100),
+  maxConversations: Math.min(Math.max(Number(process.env.MAX_DM_RESULTS) || 15, 1), 100),
   showSelfRepliesFromX:
     String(process.env.SHOW_SELF_REPLIES_FROM_X || "true").toLowerCase() !== "false",
 };
 
 function validateConfig() {
-  const required = [
-    ["DISCORD_BOT_TOKEN", CONFIG.discordToken],
-    ["DISCORD_GUILD_ID", CONFIG.guildId],
-    ["X_CONSUMER_KEY", CONFIG.xConsumerKey],
-    ["X_CONSUMER_SECRET", CONFIG.xConsumerSecret],
-    ["X_ACCESS_TOKEN", CONFIG.xAccessToken],
-    ["X_ACCESS_TOKEN_SECRET", CONFIG.xAccessTokenSecret],
-  ];
-  const missing = required
-    .filter(([, val]) => !val || val.includes("วาง_"))
-    .map(([name]) => name);
+  const missing = [];
+  if (!CONFIG.discordToken || CONFIG.discordToken.includes("วาง_")) {
+    missing.push("DISCORD_BOT_TOKEN");
+  }
+  if (!CONFIG.guildId || CONFIG.guildId.includes("วาง_")) {
+    missing.push("DISCORD_GUILD_ID");
+  }
+
+  const hasOAuth1 =
+    CONFIG.xConsumerKey &&
+    !CONFIG.xConsumerKey.includes("วาง_") &&
+    CONFIG.xConsumerSecret &&
+    !CONFIG.xConsumerSecret.includes("วาง_") &&
+    CONFIG.xAccessToken &&
+    !CONFIG.xAccessToken.includes("วาง_") &&
+    CONFIG.xAccessTokenSecret &&
+    !CONFIG.xAccessTokenSecret.includes("วาง_");
+
+  const hasOAuth2 = Boolean(CONFIG.xOAuth2AccessToken || CONFIG.xOAuth2RefreshToken);
+
+  if (!hasOAuth1 && !hasOAuth2) {
+    missing.push(
+      "X_CONSUMER_KEY / X_CONSUMER_SECRET / X_ACCESS_TOKEN / X_ACCESS_TOKEN_SECRET (หรือ X_OAUTH2_ACCESS_TOKEN)"
+    );
+  }
 
   if (missing.length > 0) {
-    console.error("❌ กรุณาใส่ค่าต่อไปนี้ในไฟล์ .env ให้ครบก่อนรันบอท:");
+    console.error("[UTWO-DM] กรุณาใส่ค่าต่อไปนี้ในตัวแปรระบบ / .env ให้ครบก่อนรันบอท:");
     for (const name of missing) {
       console.error(`   - ${name}`);
     }
@@ -59,14 +84,25 @@ function validateConfig() {
 
 validateConfig();
 
+const store = new StateStore();
+const savedOAuth2 = store.getOAuth2Tokens();
+
 const xApi = new XApiClient({
   consumerKey: CONFIG.xConsumerKey,
   consumerSecret: CONFIG.xConsumerSecret,
   accessToken: CONFIG.xAccessToken,
   accessTokenSecret: CONFIG.xAccessTokenSecret,
+  clientId: CONFIG.xClientId,
+  clientSecret: CONFIG.xClientSecret,
+  oauth2AccessToken:
+    (savedOAuth2 && savedOAuth2.accessToken) || CONFIG.xOAuth2AccessToken,
+  oauth2RefreshToken:
+    (savedOAuth2 && savedOAuth2.refreshToken) || CONFIG.xOAuth2RefreshToken,
+  onTokenRefresh: (tokens) => store.setOAuth2Tokens(tokens),
 });
-const myXUserId = xApi.getMyUserId();
-const store = new StateStore();
+
+let myXUserId = xApi.getMyUserId();
+let xChat = null;
 
 const client = new Client({
   intents: [
@@ -78,6 +114,7 @@ const client = new Client({
 
 let isPolling = false;
 let lastPollAt = null;
+let lastPollStatus = "กำลังเริ่มต้น...";
 let pollTimer = null;
 
 // ================= ฟังก์ชันช่วยจัดการข้อความและผู้ใช้ =================
@@ -96,21 +133,41 @@ function sanitizeChannelName(raw) {
   return (cleaned || "customer").slice(0, 85);
 }
 
-function extractCustomerIdFromConv(convId, fallbackSenderId) {
+function extractCustomerIdFromConv(conv, fallbackSenderId) {
   if (fallbackSenderId && fallbackSenderId !== myXUserId) {
-    return fallbackSenderId;
+    return String(fallbackSenderId);
   }
-  // 1-on-1 conversation ID บน X มีรูปแบบ "<userId1>-<userId2>"
-  const parts = String(convId || "").split("-");
+  if (conv && Array.isArray(conv.participants)) {
+    for (const p of conv.participants) {
+      const uid = typeof p === "string" ? p : p && (p.user_id || p.id);
+      if (uid && String(uid) !== myXUserId) return String(uid);
+    }
+  }
+  const convId = typeof conv === "string" ? conv : conv && conv.id;
+  const parts = String(convId || "").split(/[-:]/);
   if (parts.length === 2 && myXUserId) {
     const other = parts.find((p) => p !== myXUserId);
     if (other && /^\d+$/.test(other)) return other;
   }
-  return fallbackSenderId || "";
+  return fallbackSenderId ? String(fallbackSenderId) : "";
 }
 
-async function resolveUser(userId) {
-  if (!userId) return { id: "", name: "ผู้ใช้ X", username: "", profile_image_url: "" };
+async function resolveUser(userId, includesUsers = []) {
+  if (!userId) {
+    return { id: "", name: "ผู้ใช้ X", username: "", profile_image_url: "" };
+  }
+
+  const fromIncludes = (includesUsers || []).find((u) => String(u.id) === String(userId));
+  if (fromIncludes) {
+    const info = {
+      id: String(fromIncludes.id),
+      name: fromIncludes.name || fromIncludes.username || `User ${userId}`,
+      username: fromIncludes.username || "",
+      profile_image_url: fromIncludes.profile_image_url || "",
+    };
+    store.setCachedUser(userId, info);
+    return info;
+  }
 
   const cached = store.getCachedUser(userId);
   if (cached) return cached;
@@ -119,7 +176,7 @@ async function resolveUser(userId) {
     const user = await xApi.getUserById(userId);
     if (user) {
       const info = {
-        id: user.id || userId,
+        id: String(user.id || userId),
         name: user.name || user.username || `User ${userId}`,
         username: user.username || "",
         profile_image_url: user.profile_image_url || "",
@@ -128,18 +185,18 @@ async function resolveUser(userId) {
       return info;
     }
   } catch (err) {
-    console.warn(`⚠️ ดึงข้อมูลผู้ใช้ X (${userId}) ไม่สำเร็จ:`, err.message);
+    console.warn(`[UTWO-DM] ดึงข้อมูลผู้ใช้ X (${userId}) ไม่สำเร็จ:`, err.message);
   }
 
-  return { id: userId, name: `User ${userId}`, username: "", profile_image_url: "" };
+  return { id: String(userId), name: `User ${userId}`, username: "", profile_image_url: "" };
 }
 
 function parseConvIdFromTopic(topic) {
-  const match = String(topic || "").match(/Conv:\s*([A-Za-z0-9_-]+)/);
+  const match = String(topic || "").match(/Conv:\s*([A-Za-z0-9_:-]+)/);
   return match ? match[1] : null;
 }
 
-// ================= จัดการหมวดหมู่และห้องแชทของลูกค้า =================
+// ================= จัดการหมวดหมู่ ห้องคู่มือ และห้องลูกค้า =================
 
 async function ensureCategory(guild) {
   const targetId = CONFIG.categoryId || store.getCategoryId();
@@ -294,7 +351,6 @@ async function ensureGuideChannel(guild, category) {
     }
   }
 
-  // สร้างห้องคู่มือใหม่ (ให้สมาชิกอ่านได้อย่างเดียว เพื่อไม่ให้คู่มือโดนข้อความอื่นดันหาย)
   const overwrites = [
     {
       id: guild.roles.everyone.id,
@@ -339,7 +395,6 @@ async function ensureGuideChannel(guild, category) {
 }
 
 async function ensureCustomerChannel(guild, convId, customer) {
-  // 1) เช็กจาก mapping ที่บันทึกไว้
   const mapping = store.getChannelMappingByConv(convId);
   if (mapping && mapping.channelId) {
     try {
@@ -348,15 +403,14 @@ async function ensureCustomerChannel(guild, convId, customer) {
         return { channel: ch, isNew: false };
       }
     } catch {
-      // ห้องเดิมถูกลบไปแล้ว จะสร้างห้องใหม่ด้านล่าง
+      // ห้องเดิมถูกลบไปแล้ว
     }
   }
 
   const category = await ensureCategory(guild);
-
-  // 2) ค้นหาห้องเดิมของลูกค้าคนนี้ในเซิร์ฟเวอร์ (กันสร้างซ้ำเวลารีเซ็ต/Redeploy)
   const channelName = `dm-${sanitizeChannelName(customer.username || customer.id || convId)}`;
   const allChannels = await guild.channels.fetch();
+
   for (const ch of allChannels.values()) {
     if (ch && ch.type === ChannelType.GuildText) {
       const matchesTopic = parseConvIdFromTopic(ch.topic) === convId;
@@ -369,7 +423,6 @@ async function ensureCustomerChannel(guild, convId, customer) {
     }
   }
 
-  // 3) สร้างห้องใหม่เฉพาะลูกค้าคนนี้
   const label = customer.username
     ? `${customer.name} (@${customer.username})`
     : customer.name;
@@ -408,126 +461,179 @@ async function ensureCustomerChannel(guild, convId, customer) {
   return { channel: newChannel, isNew: true };
 }
 
-// ================= ดึง DM จาก X เข้า Discord =================
+// ================= ส่งข้อความเข้าห้องลูกค้าใน Discord =================
 
-async function pollXDirectMessages(guild) {
+async function dispatchIncomingMessage(guild, { conv, msg, includesUsers = [] }) {
+  const convId = msg.conversationId || (conv && conv.id);
+  const isSelf = Boolean(myXUserId && msg.senderId && String(msg.senderId) === myXUserId);
+
+  if (isSelf) {
+    if (CONFIG.showSelfRepliesFromX && convId) {
+      const mapping = store.getChannelMappingByConv(convId);
+      if (mapping && mapping.channelId) {
+        try {
+          const ch = await guild.channels.fetch(mapping.channelId);
+          if (ch && ch.type === ChannelType.GuildText) {
+            const selfEmbed = new EmbedBuilder()
+              .setColor(0x3f3f46)
+              .setAuthor({ name: "↳ ตอบกลับจากแอป X" })
+              .setDescription(truncate(msg.text || "↳ ส่งรูปภาพหรือไฟล์แนบ", 3500))
+              .setFooter({ text: "UTWO-DM" })
+              .setTimestamp(msg.createdAt ? new Date(msg.createdAt) : new Date());
+            await ch.send({ embeds: [selfEmbed] });
+          }
+        } catch (err) {
+          console.warn("[UTWO-DM] ส่งประวัติการตอบจากแอป X ไม่สำเร็จ:", err.message);
+        }
+      }
+    }
+    return;
+  }
+
+  const customerId = extractCustomerIdFromConv(conv || convId, msg.senderId);
+  const customer = await resolveUser(customerId, includesUsers);
+  const { channel } = await ensureCustomerChannel(guild, convId, customer);
+
+  const senderLabel = customer.username
+    ? `${customer.name} (@${customer.username})`
+    : customer.name;
+  const chatUrl = `https://x.com/messages/${convId}`;
+
+  let text = String(msg.text || "").trim();
+  if (msg.hasAttachments) {
+    text = text
+      ? `${text}\n\n↳ มีรูปภาพหรือไฟล์แนบ — กดหัวข้อเพื่อเปิดดูบน X`
+      : "↳ ลูกค้าส่งรูปภาพหรือไฟล์แนบ — กดหัวข้อเพื่อเปิดดูบน X";
+  }
+  if (!text) text = "(ไม่มีข้อความ)";
+
+  const dmEmbed = new EmbedBuilder()
+    .setColor(0x18181b)
+    .setAuthor({
+      name: senderLabel,
+      iconURL: customer.profile_image_url || undefined,
+      url: customer.username ? `https://x.com/${customer.username}` : chatUrl,
+    })
+    .setTitle("▸ ข้อความใหม่")
+    .setURL(chatUrl)
+    .setDescription(truncate(text, 3800))
+    .setTimestamp(msg.createdAt ? new Date(msg.createdAt) : new Date())
+    .setFooter({ text: "UTWO-DM  ·  พิมพ์ตอบได้เลย  |  ใส่ // เพื่อคุยกันเอง" });
+
+  const messagePayload = {
+    embeds: [dmEmbed],
+    allowedMentions: {
+      parse: [],
+      roles: CONFIG.mentionRoleId ? [CONFIG.mentionRoleId] : [],
+    },
+  };
+  if (CONFIG.mentionRoleId) {
+    messagePayload.content = `<@&${CONFIG.mentionRoleId}>`;
+  }
+
+  await channel.send(messagePayload);
+}
+
+// ================= ดึงแชทจาก X Chat API (/2/chat/...) =================
+
+async function pollXChat(guild) {
   if (isPolling) return;
   isPolling = true;
 
   try {
-    const { rateLimited, events } = await xApi.getRecentDmEvents(CONFIG.maxDmResults);
+    const { rateLimited, conversations, includes } =
+      await xApi.getChatConversations(CONFIG.maxConversations);
     lastPollAt = new Date();
 
     if (rateLimited) {
-      console.warn("⚠️ โดน X API Rate Limit (429) — รอรอบถัดไป");
+      lastPollStatus = "Rate Limit (429)";
+      console.warn("[UTWO-DM] โดน X Chat API Rate Limit (429) — รอรอบถัดไป");
       return;
     }
 
-    // รันครั้งแรก: ข้ามข้อความเก่าทั้งหมด จะได้ไม่สร้างห้องเก่ารัว ๆ
+    const includesUsers = Array.isArray(includes && includes.users) ? includes.users : [];
+    lastPollStatus = `X Chat ปกติ (${conversations.length} ห้อง)`;
+
+    // รันครั้งแรก: บันทึก newest_event_id ของทุกห้องแชทที่มีอยู่แล้ว จะได้ไม่ส่งของเก่ารัว ๆ
     if (!store.isInitialized()) {
-      const ids = events.map((ev) => ev.id).filter(Boolean);
-      store.markManyProcessed(ids);
+      const pairs = conversations
+        .filter((c) => c && c.id)
+        .map((c) => [c.id, c.newest_event_id || c.updated_at || "init"]);
+      store.setManyConvNewestEvents(pairs);
       store.setInitialized();
-      console.log(`✅ เริ่มต้นระบบสำเร็จ (ข้ามข้อความ DM เดิม ${ids.length} รายการ)`);
+      console.log(
+        `[UTWO-DM] เริ่มต้นระบบ X Chat สำเร็จ (พบ ${conversations.length} ห้องแชทเดิมในกล่องข้อความ)`
+      );
       return;
     }
 
-    // เรียงจากเก่าไปใหม่
-    const unseen = events
-      .filter((ev) => ev && ev.id && !store.hasProcessed(ev.id))
-      .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+    // หาเฉพาะห้องแชทที่มี newest_event_id เปลี่ยน (ประหยัดเครดิต ไม่ดึง events ของห้องที่ไม่มีข้อความใหม่)
+    const updatedConvs = conversations.filter((c) => {
+      if (!c || !c.id) return false;
+      const latestMarker = String(c.newest_event_id || c.updated_at || "");
+      if (!latestMarker) return false;
+      return store.getConvNewestEvent(c.id) !== latestMarker;
+    });
 
-    if (unseen.length === 0) return;
+    if (updatedConvs.length === 0) return;
 
-    console.log(`📩 พบ DM ใหม่ ${unseen.length} รายการ`);
+    console.log(`[UTWO-DM] พบห้อง X Chat ที่อัปเดต ${updatedConvs.length} ห้อง`);
 
-    for (const ev of unseen) {
-      const convId = ev.dm_conversation_id;
-      const isSelf = Boolean(myXUserId && ev.sender_id === myXUserId);
+    for (const conv of updatedConvs) {
+      const latestMarker = String(conv.newest_event_id || conv.updated_at || "");
 
-      // กรณีเราตอบลูกค้าเองจากแอป X / เว็บ X (ไม่ได้ตอบผ่าน Discord)
-      if (isSelf) {
-        if (CONFIG.showSelfRepliesFromX && convId) {
-          const mapping = store.getChannelMappingByConv(convId);
-          if (mapping && mapping.channelId) {
-            try {
-              const ch = await guild.channels.fetch(mapping.channelId);
-              if (ch && ch.type === ChannelType.GuildText) {
-                const selfEmbed = new EmbedBuilder()
-                  .setColor(0x3f3f46)
-                  .setAuthor({ name: "↳ ตอบกลับจากแอป X" })
-                  .setDescription(truncate(ev.text || "↳ ส่งรูปภาพหรือไฟล์แนบ", 3500))
-                  .setFooter({ text: "UTWO-DM" })
-                  .setTimestamp(ev.created_at ? new Date(ev.created_at) : new Date());
-                await ch.send({ embeds: [selfEmbed] });
-              }
-            } catch (err) {
-              console.warn("[UTWO-DM] ส่งประวัติการตอบจากแอป X ไม่สำเร็จ:", err.message);
-            }
-          }
+      // กรณีปลดล็อก X Chat ด้วย PIN แล้ว → ดึงและถอดรหัสข้อความทั้งหมดในห้องนั้น
+      if (xChat && xChat.isReady()) {
+        const { rateLimited: evLimited, messages } =
+          await xChat.fetchAndDecryptConversation(conv.id, 25);
+
+        if (evLimited) {
+          console.warn("[UTWO-DM] โดน Rate Limit ตอนดึง events ของห้อง", conv.id);
+          continue;
         }
-        store.markProcessed(ev.id);
-        continue;
+
+        const prevMarker = store.getConvNewestEvent(conv.id);
+        // ถ้าเป็นห้องใหม่ที่ไม่เคยมีใน state มาก่อน ให้ส่งเฉพาะข้อความล่าสุดของห้องนั้น (ไม่สแปมประวัติเก่า 25 ข้อความ)
+        const unseen = messages.filter(
+          (m) => !store.hasProcessed(m.id) && !store.hasProcessed(m.sequenceId)
+        );
+        const toSend = !prevMarker && unseen.length > 3 ? unseen.slice(-3) : unseen;
+
+        for (const msg of toSend) {
+          await dispatchIncomingMessage(guild, { conv, msg, includesUsers });
+          store.markProcessed(msg.id);
+          if (msg.sequenceId) store.markProcessed(msg.sequenceId);
+        }
+
+        // บันทึกข้อความอื่น ๆ ในรอบนี้ด้วย
+        for (const msg of unseen) {
+          store.markProcessed(msg.id);
+          if (msg.sequenceId) store.markProcessed(msg.sequenceId);
+        }
+        store.setConvNewestEvent(conv.id, latestMarker);
+      } else {
+        // กรณียังไม่ได้ใส่ X_CHAT_PIN → แจ้งเตือนว่ามีข้อความใหม่พร้อมลิงก์เปิดแชทบน X
+        const fallbackMsg = {
+          id: latestMarker,
+          conversationId: conv.id,
+          senderId: extractCustomerIdFromConv(conv, ""),
+          text: "มีข้อความใหม่เข้าใน X Chat *(ใส่ตัวแปร `X_CHAT_PIN` บนโฮสต์เพื่อถอดรหัสอ่านเนื้อหาและพิมพ์ตอบกลับจาก Discord)*",
+          hasAttachments: false,
+          createdAt: conv.updated_at || new Date().toISOString(),
+        };
+        await dispatchIncomingMessage(guild, { conv, msg: fallbackMsg, includesUsers });
+        store.setConvNewestEvent(conv.id, latestMarker);
       }
-
-      // ข้อความใหม่จากลูกค้า
-      const customerId = extractCustomerIdFromConv(convId, ev.sender_id);
-      const customer = await resolveUser(customerId);
-      const { channel } = await ensureCustomerChannel(guild, convId, customer);
-
-      const senderLabel = customer.username
-        ? `${customer.name} (@${customer.username})`
-        : customer.name;
-      const chatUrl = `https://x.com/messages/${convId}`;
-
-      let text = String(ev.text || "").trim();
-      const hasAttachments =
-        ev.attachments &&
-        ((ev.attachments.media_keys && ev.attachments.media_keys.length > 0) ||
-          (ev.attachments.card_ids && ev.attachments.card_ids.length > 0));
-
-      if (hasAttachments) {
-        text = text
-          ? `${text}\n\n↳ มีรูปภาพหรือไฟล์แนบ — กดหัวข้อเพื่อเปิดดูบน X`
-          : "↳ ลูกค้าส่งรูปภาพหรือไฟล์แนบ — กดหัวข้อเพื่อเปิดดูบน X";
-      }
-      if (!text) text = "(ไม่มีข้อความ)";
-
-      const dmEmbed = new EmbedBuilder()
-        .setColor(0x18181b)
-        .setAuthor({
-          name: senderLabel,
-          iconURL: customer.profile_image_url || undefined,
-          url: customer.username ? `https://x.com/${customer.username}` : chatUrl,
-        })
-        .setTitle("▸ ข้อความใหม่")
-        .setURL(chatUrl)
-        .setDescription(truncate(text, 3800))
-        .setTimestamp(ev.created_at ? new Date(ev.created_at) : new Date())
-        .setFooter({ text: "UTWO-DM  ·  พิมพ์ตอบได้เลย  |  ใส่ // เพื่อคุยกันเอง" });
-
-      const messagePayload = {
-        embeds: [dmEmbed],
-        allowedMentions: {
-          parse: [],
-          roles: CONFIG.mentionRoleId ? [CONFIG.mentionRoleId] : [],
-        },
-      };
-      if (CONFIG.mentionRoleId) {
-        messagePayload.content = `<@&${CONFIG.mentionRoleId}>`;
-      }
-
-      await channel.send(messagePayload);
-      store.markProcessed(ev.id);
     }
   } catch (err) {
-    console.error("❌ เกิดข้อผิดพลาดตอนเช็ก X DM:", err.message);
+    lastPollStatus = `Error: ${err.message}`;
+    console.error("[UTWO-DM] เกิดข้อผิดพลาดตอนเช็ก X Chat:", err.message);
   } finally {
     isPolling = false;
   }
 }
 
-// ================= รับข้อความจาก Discord ส่งกลับเข้า X DM =================
+// ================= รับข้อความจาก Discord ส่งกลับเข้า X Chat =================
 
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot || !message.guild) return;
@@ -535,13 +641,14 @@ client.on(Events.MessageCreate, async (message) => {
 
   const rawText = String(message.content || "").trim();
 
-  // คำสั่งเช็กสถานะบอท / ส่งคู่มือซ้ำ (พิมพ์ได้ทุกห้อง)
   if (rawText === "!ping") {
     const lastStr = lastPollAt
       ? lastPollAt.toLocaleTimeString("th-TH", { timeZone: "Asia/Bangkok" })
       : "ยังไม่ได้เช็ก";
+    const cryptoState =
+      xChat && xChat.isReady() ? "ปลดล็อก X Chat แล้ว" : "ยังไม่ปลดล็อก (ต้องใส่ X_CHAT_PIN)";
     await message.reply(
-      `◈ **UTWO-DM**  ┃  ออนไลน์ปกติ  ·  เช็กทุก ${CONFIG.pollIntervalSec} วินาที *(ล่าสุด: ${lastStr})*`
+      `◈ **UTWO-DM**  ┃  ${lastPollStatus}  ·  ${cryptoState}  ·  เช็กล่าสุด: ${lastStr}`
     );
     return;
   }
@@ -564,7 +671,6 @@ client.on(Events.MessageCreate, async (message) => {
   // คุยกันเองในทีม (ขึ้นต้นด้วย //) → ไม่ส่งไปหาลูกค้า
   if (rawText.startsWith("//")) return;
 
-  // คำสั่งปิดห้องลูกค้า
   if (rawText === "!close") {
     await message.reply(
       "▸ กำลังปิดห้องนี้ใน 2 วินาที *(หากลูกค้าทักมาใหม่ บอทจะเปิดห้องใหม่ให้อัตโนมัติ)*"
@@ -580,7 +686,6 @@ client.on(Events.MessageCreate, async (message) => {
     return;
   }
 
-  // คำสั่งดูข้อมูลลูกค้า
   if (rawText === "!info") {
     const mapping = store.getChannelMappingByConv(convId) || {};
     const label = mapping.customerUsername
@@ -597,7 +702,6 @@ client.on(Events.MessageCreate, async (message) => {
     return;
   }
 
-  // เตรียมข้อความที่จะส่งไป X DM (รวมลิงก์ไฟล์แนบถ้ามีการส่งรูปใน Discord)
   const parts = [];
   if (rawText) parts.push(rawText);
   if (message.attachments && message.attachments.size > 0) {
@@ -610,56 +714,59 @@ client.on(Events.MessageCreate, async (message) => {
   if (!replyText) return;
 
   if (replyText.length > 10000) {
-    await message.reply("✕ **ส่งไม่สำเร็จ** : ข้อความยาวเกินลิมิตของ X DM (สูงสุด 10,000 ตัวอักษร)");
+    await message.reply(
+      "✕ **ส่งไม่สำเร็จ** : ข้อความยาวเกินลิมิตของ X DM (สูงสุด 10,000 ตัวอักษร)"
+    );
     return;
   }
 
   try {
-    const sent = await xApi.sendDmReply(convId, replyText);
-    if (sent && sent.dm_event_id) {
-      // บันทึก ID ที่เพิ่งส่งไว้ทันที กันรอบ Poll ถัดไปส่งซ้ำกลับมา
-      store.markProcessed(sent.dm_event_id);
+    const sent = await xChat.sendEncryptedReply(convId, replyText);
+    if (sent && sent.messageId) {
+      store.markProcessed(sent.messageId);
+    }
+    const returnedId =
+      sent && sent.apiRes && (sent.apiRes.id || sent.apiRes.dm_event_id || sent.apiRes.event_id);
+    if (returnedId) {
+      store.markProcessed(String(returnedId));
+      store.setConvNewestEvent(convId, String(returnedId));
     }
     await message.react("\u2714\uFE0F").catch(() => {});
-    console.log(
-      `[UTWO-DM] ส่งตอบกลับเข้า X DM (${convId}) โดย ${message.author.tag}`
-    );
+    console.log(`[UTWO-DM] ส่งตอบกลับเข้า X Chat (${convId}) โดย ${message.author.tag}`);
   } catch (err) {
     await message.reply(`✕ **ส่งไม่สำเร็จ** : \`${err.message}\``);
-    console.error("[UTWO-DM] ส่งตอบกลับ X DM ไม่สำเร็จ:", err.message);
+    console.error("[UTWO-DM] ส่งตอบกลับ X Chat ไม่สำเร็จ:", err.message);
   }
 });
 
-// ล้าง mapping อัตโนมัติถ้าแอดมินกดลบห้องเอง
 client.on(Events.ChannelDelete, (channel) => {
   if (store.getConvIdByChannel(channel.id)) {
     store.unlinkChannel(channel.id);
-    console.log(`🧹 ล้างข้อมูลห้องที่ถูกลบแล้ว: ${channel.id}`);
+    console.log(`[UTWO-DM] ล้างข้อมูลห้องที่ถูกลบแล้ว: ${channel.id}`);
   }
 });
 
-// พอบอทถูกเชิญเข้าเซิร์ฟเวอร์ สร้างหมวดหมู่ + ห้องคู่มือให้อัตโนมัติทันที
 client.on(Events.GuildCreate, async (guild) => {
   if (guild.id !== CONFIG.guildId) return;
   try {
     const category = await ensureCategory(guild);
     await ensureGuideChannel(guild, category);
   } catch (err) {
-    console.error("❌ สร้างห้องคู่มือตอนเข้าเซิร์ฟไม่สำเร็จ:", err.message);
+    console.error("[UTWO-DM] สร้างห้องคู่มือตอนเข้าเซิร์ฟไม่สำเร็จ:", err.message);
   }
 });
 
 // ================= เริ่มทำงาน =================
 
 client.once(Events.ClientReady, async (readyClient) => {
-  console.log(`🤖 บอทออนไลน์แล้วในชื่อ: ${readyClient.user.tag}`);
+  console.log(`[UTWO-DM] บอทออนไลน์แล้วในชื่อ: ${readyClient.user.tag}`);
 
   let guild;
   try {
     guild = await readyClient.guilds.fetch(CONFIG.guildId);
   } catch (err) {
     console.error(
-      `❌ ไม่พบเซิร์ฟเวอร์ ID ${CONFIG.guildId} — กรุณาเช็กว่าเชิญบอทเข้าเซิร์ฟเวอร์แล้วและใส่ DISCORD_GUILD_ID ถูกต้อง:`,
+      `[UTWO-DM] ไม่พบเซิร์ฟเวอร์ ID ${CONFIG.guildId} — กรุณาเช็กว่าเชิญบอทเข้าเซิร์ฟเวอร์แล้วและใส่ DISCORD_GUILD_ID ถูกต้อง:`,
       err.message
     );
     process.exit(1);
@@ -668,14 +775,33 @@ client.once(Events.ClientReady, async (readyClient) => {
   const category = await ensureCategory(guild);
   await ensureGuideChannel(guild, category);
 
-  // เช็ก X DM ทันที 1 รอบ แล้วตั้งรอบเช็กอัตโนมัติ
-  await pollXDirectMessages(guild);
-  pollTimer = setInterval(
-    () => pollXDirectMessages(guild),
-    CONFIG.pollIntervalSec * 1000
-  );
+  // หา X User ID ของแอคหลักถ้ายังไม่มี (กรณีใช้ OAuth 2.0)
+  if (!myXUserId) {
+    try {
+      const me = await xApi.getMe();
+      if (me && me.id) myXUserId = String(me.id);
+    } catch (err) {
+      console.warn("[UTWO-DM] ดึง /2/users/me ไม่สำเร็จ:", err.message);
+    }
+  }
+
+  // เตรียม X Chat Encryption Engine (ปลดล็อกด้วย X_CHAT_PIN)
+  xChat = new XChatEngine({
+    xApi,
+    myUserId,
+    pin: CONFIG.xChatPin,
+  });
+
+  try {
+    await xChat.init();
+  } catch (err) {
+    console.error("[UTWO-DM] ปลดล็อก X Chat ไม่สำเร็จ:", err.message);
+  }
+
+  await pollXChat(guild);
+  pollTimer = setInterval(() => pollXChat(guild), CONFIG.pollIntervalSec * 1000);
   console.log(
-    `⏱️ เริ่มดัก X DM อัตโนมัติทุก ${CONFIG.pollIntervalSec} วินาทีในเซิร์ฟเวอร์ "${guild.name}"`
+    `[UTWO-DM] เริ่มดัก X Chat อัตโนมัติทุก ${CONFIG.pollIntervalSec} วินาทีในเซิร์ฟเวอร์ "${guild.name}"`
   );
 });
 

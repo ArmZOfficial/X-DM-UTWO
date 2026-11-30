@@ -13,7 +13,10 @@ const {
 const { XApiClient } = require("./xApi");
 const { XChatEngine } = require("./xChat");
 const { StateStore } = require("./store");
-const { extractMediaFromDiscordMessage } = require("./media");
+const {
+  extractMediaFromDiscordMessage,
+  replaceCustomEmojisWithNames,
+} = require("./media");
 
 // ================= อ่านและตรวจสอบค่า .env =================
 function cleanId(raw) {
@@ -531,13 +534,13 @@ async function dispatchIncomingMessage(guild, { conv, msg, includesUsers = [] })
   if (!text) text = "(ไม่มีข้อความ)";
 
   const dmEmbed = new EmbedBuilder()
-    .setColor(0x18181b)
+    .setColor(msg.kind === "reaction" ? 0x3f3f46 : 0x18181b)
     .setAuthor({
       name: senderLabel,
       iconURL: customer.profile_image_url || undefined,
       url: customer.username ? `https://x.com/${customer.username}` : chatUrl,
     })
-    .setTitle("▸ ข้อความใหม่")
+    .setTitle(msg.kind === "reaction" ? "▸ รีแอคชันจากลูกค้า" : "▸ ข้อความใหม่")
     .setURL(chatUrl)
     .setDescription(truncate(text, 3800))
     .setTimestamp(msg.createdAt ? new Date(msg.createdAt) : new Date())
@@ -548,10 +551,13 @@ async function dispatchIncomingMessage(guild, { conv, msg, includesUsers = [] })
     ...(discordFiles.length > 0 ? { files: discordFiles } : {}),
     allowedMentions: {
       parse: [],
-      roles: CONFIG.mentionRoleId ? [CONFIG.mentionRoleId] : [],
+      roles:
+        msg.kind !== "reaction" && CONFIG.mentionRoleId
+          ? [CONFIG.mentionRoleId]
+          : [],
     },
   };
-  if (CONFIG.mentionRoleId) {
+  if (msg.kind !== "reaction" && CONFIG.mentionRoleId) {
     messagePayload.content = `<@&${CONFIG.mentionRoleId}>`;
   }
 
@@ -1025,7 +1031,7 @@ client.on(Events.MessageCreate, async (message) => {
           mediaErr.message
         );
         const fallbackParts = [];
-        if (rawText) fallbackParts.push(rawText);
+        if (rawText) fallbackParts.push(replaceCustomEmojisWithNames(rawText));
         if (message.attachments && message.attachments.size > 0) {
           for (const att of message.attachments.values()) {
             if (att.url) fallbackParts.push(att.url);

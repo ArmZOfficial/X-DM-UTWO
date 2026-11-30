@@ -9,6 +9,12 @@ const DIRECT_IMAGE_URL_REGEX =
 const SUPPORTED_EXT_REGEX =
   /\.(gif|png|jpe?g|webp|mp3|wav|m4a|ogg|flac|aac|mp4|mov|webm|pdf|zip)(?:\?|$)/i;
 
+const DISCORD_CUSTOM_EMOJI_REGEX = /<(a?):([a-zA-Z0-9_]+):(\d{15,22})>/g;
+
+function replaceCustomEmojisWithNames(text) {
+  return String(text || "").replace(DISCORD_CUSTOM_EMOJI_REGEX, ":$2:");
+}
+
 function guessExtFromMime(mime, fallbackNameOrUrl = "") {
   const urlMatch = String(fallbackNameOrUrl).match(SUPPORTED_EXT_REGEX);
   if (urlMatch) return urlMatch[1].toLowerCase().replace("jpeg", "jpg");
@@ -242,7 +248,73 @@ async function extractMediaFromDiscordMessage(message) {
     }
   }
 
+  // 3) สติกเกอร์ Discord (PNG / APNG / GIF)
+  if (message.stickers && message.stickers.size > 0) {
+    for (const sticker of message.stickers.values()) {
+      if (!sticker || !sticker.url) continue;
+      // format 3 = Lottie (JSON) ส่งเป็นรูปตรงไม่ได้
+      if (sticker.format === 3) {
+        remainingText = remainingText
+          ? `${remainingText}\n[สติกเกอร์: ${sticker.name}]`
+          : `[สติกเกอร์: ${sticker.name}]`;
+        continue;
+      }
+      try {
+        const downloaded = await downloadMediaBytes(
+          sticker.url,
+          `sticker_${sticker.name || sticker.id}`
+        );
+        if (downloaded) files.push(downloaded);
+      } catch (err) {
+        console.warn("[UTWO-DM] ดาวน์โหลดสติกเกอร์ไม่สำเร็จ:", err.message);
+      }
+    }
+  }
+
+  // 4) Custom Emoji ของ Discord ทั้งแบบนิ่ง (<:name:id>) และแบบขยับ (<a:name:id>)
+  if (remainingText && DISCORD_CUSTOM_EMOJI_REGEX.test(remainingText)) {
+    DISCORD_CUSTOM_EMOJI_REGEX.lastIndex = 0;
+    const matches = [...remainingText.matchAll(DISCORD_CUSTOM_EMOJI_REGEX)];
+    const seenEmojiIds = new Set();
+    let downloadedCount = 0;
+
+    for (const m of matches) {
+      if (downloadedCount >= 4) break; // จำกัดสูงสุด 4 อิโมจิต่อข้อความ
+      const isAnimated = m[1] === "a";
+      const emojiName = m[2];
+      const emojiId = m[3];
+      if (seenEmojiIds.has(emojiId)) continue;
+      seenEmojiIds.add(emojiId);
+
+      const ext = isAnimated ? "gif" : "png";
+      const emojiUrl = `https://cdn.discordapp.com/emojis/${emojiId}.${ext}?size=128&quality=lossless`;
+      try {
+        const downloaded = await downloadMediaBytes(
+          emojiUrl,
+          `emoji_${emojiName}.${ext}`,
+          isAnimated ? "image/gif" : "image/png"
+        );
+        if (downloaded) {
+          files.push(downloaded);
+          downloadedCount++;
+        }
+      } catch (err) {
+        console.warn(`[UTWO-DM] ดาวน์โหลดอิโมจิ ${emojiName} ไม่สำเร็จ:`, err.message);
+      }
+    }
+
+    // ลบโค้ด <a:name:id> ออกจากข้อความ (ถ้ามีข้อความพิมพ์มาด้วยจะยังอยู่ครบ)
+    if (downloadedCount > 0) {
+      remainingText = remainingText
+        .replace(DISCORD_CUSTOM_EMOJI_REGEX, " ")
+        .replace(/[ \t]{2,}/g, " ")
+        .trim();
+    } else {
+      remainingText = replaceCustomEmojisWithNames(remainingText);
+    }
+  }
+
   return { files, remainingText };
 }
 
-module.exports = { extractMediaFromDiscordMessage };
+module.exports = { extractMediaFromDiscordMessage, replaceCustomEmojisWithNames };

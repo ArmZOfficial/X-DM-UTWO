@@ -317,7 +317,37 @@ class XChatEngine {
 
       const content = ev.content || {};
       const contentType = content.contentType || "text";
-      if (contentType !== "text" && contentType !== "edit") continue;
+      if (
+        contentType !== "text" &&
+        contentType !== "edit" &&
+        contentType !== "reaction"
+      ) {
+        continue;
+      }
+
+      if (contentType === "reaction") {
+        const emoji = String(content.emoji || "").trim();
+        const eventId = String(ev.id || ev.sequenceId || "");
+        if (!emoji || !eventId) continue;
+        messages.push({
+          id: eventId,
+          sequenceId: ev.sequenceId ? String(ev.sequenceId) : eventId,
+          conversationId,
+          senderId: ev.senderId ? String(ev.senderId) : "",
+          kind: "reaction",
+          emoji,
+          targetSequenceId: content.targetMessageSequenceId
+            ? String(content.targetMessageSequenceId)
+            : "",
+          text: `↳ กดรีแอคชัน ${emoji}`,
+          hasAttachments: false,
+          files: [],
+          createdAt: ev.createdAtMsec
+            ? new Date(Number(ev.createdAtMsec)).toISOString()
+            : new Date().toISOString(),
+        });
+        continue;
+      }
 
       const text =
         contentType === "edit"

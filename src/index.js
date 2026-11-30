@@ -46,6 +46,9 @@ const CONFIG = {
   // รหัส PIN ของ X Chat สำหรับถอดรหัสอ่านแชทและเข้ารหัสส่งตอบกลับ
   xChatPin: String(process.env.X_CHAT_PIN || "").trim(),
 
+  // App-only Bearer Token สำหรับต่อ X Real-time Activity Stream (/2/activity/stream) เด้งใน ~1 วินาที
+  xBearerToken: String(process.env.X_BEARER_TOKEN || "").trim(),
+
   pollIntervalSec: Math.max(Number(process.env.POLL_INTERVAL_SEC) || 70, 65),
   maxConversations: Math.min(Math.max(Number(process.env.MAX_DM_RESULTS) || 15, 1), 100),
   showSelfRepliesFromX:
@@ -127,6 +130,8 @@ let lastWebhookAt = null;
 let pollTimer = null;
 let webhookServer = null;
 let activeGuild = null;
+let streamAbortController = null;
+let streamConnected = false;
 const pendingOAuthStates = new Map(); // state -> { codeVerifier, redirectUri, createdAt }
 
 // ================= ฟังก์ชันช่วยจัดการข้อความและผู้ใช้ =================
@@ -939,6 +944,103 @@ function startWebhookServer() {
   return server;
 }
 
+// ================= X Real-time Activity Stream (/2/activity/stream) =================
+
+async function startActivityStream() {
+  if (!CONFIG.xBearerToken) {
+    console.log(
+      "[UTWO-DM] ยังไม่ได้ตั้ง X_BEARER_TOKEN — ใช้ระบบ Polling/Webhook ปกติ (ใส่ X_BEARER_TOKEN เพื่อเปิดรับแชทแบบเรียลไทม์ 1 วินาที)"
+    );
+    return;
+  }
+
+  let backoffMs = 5000;
+
+  const connect = async () => {
+    streamAbortController = new AbortController();
+    let keepAliveTimer = null;
+
+    const resetKeepAlive = () => {
+      if (keepAliveTimer) clearTimeout(keepAliveTimer);
+      keepAliveTimer = setTimeout(() => {
+        console.warn("[UTWO-DM] Activity Stream เงียบเกิน 45 วินาที — กำลังเชื่อมต่อใหม่");
+        streamAbortController.abort();
+      }, 45 * 1000);
+    };
+
+    try {
+      const res = await fetch("https://api.x.com/2/activity/stream", {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${CONFIG.xBearerToken}`,
+        },
+        signal: streamAbortController.signal,
+      });
+
+      if (!res.ok || !res.body) {
+        const errText = await res.text().catch(() => "");
+        console.error(
+          `[UTWO-DM] เชื่อมต่อ X Activity Stream ไม่สำเร็จ (${res.status}): ${errText.slice(0, 300)}`
+        );
+        streamConnected = false;
+        setTimeout(connect, backoffMs);
+        backoffMs = Math.min(backoffMs * 2, 60000);
+        return;
+      }
+
+      streamConnected = true;
+      backoffMs = 5000;
+      console.log("[UTWO-DM] เชื่อมต่อ X Real-time Activity Stream สำเร็จ! (เด้งทันที ~1-2 วินาที)");
+      resetKeepAlive();
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        resetKeepAlive();
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() || "";
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue; // keep-alive heartbeat
+
+          let eventType = "stream_event";
+          try {
+            const obj = JSON.parse(trimmed);
+            eventType =
+              obj.event_type ||
+              (obj.data && obj.data.event_type) ||
+              obj.type ||
+              "chat.received";
+          } catch {
+            // ignore non-JSON chunk
+          }
+          lastWebhookAt = new Date();
+          triggerInstantSync(`stream:${eventType}`);
+        }
+      }
+    } catch (err) {
+      if (err && err.name !== "AbortError") {
+        console.warn("[UTWO-DM] X Activity Stream หลุดการเชื่อมต่อ:", err.message);
+      }
+    } finally {
+      if (keepAliveTimer) clearTimeout(keepAliveTimer);
+      streamConnected = false;
+    }
+
+    setTimeout(connect, backoffMs);
+    backoffMs = Math.min(backoffMs * 2, 60000);
+  };
+
+  connect();
+}
+
 // ================= รับข้อความจาก Discord ส่งกลับเข้า X Chat =================
 
 client.on(Events.MessageCreate, async (message) => {
@@ -953,8 +1055,9 @@ client.on(Events.MessageCreate, async (message) => {
       : "ยังไม่ได้เช็ก";
     const cryptoState =
       xChat && xChat.isReady() ? "ปลดล็อก X Chat แล้ว" : "ยังไม่ปลดล็อก (ต้องใส่ X_CHAT_PIN)";
+    const realtimeState = streamConnected ? "Stream เรียลไทม์: ออนไลน์" : "โหมด Polling";
     await message.reply(
-      `◈ **UTWO-DM**  ┃  ${lastPollStatus}  ·  ${cryptoState}  ·  เช็กล่าสุด: ${lastStr}`
+      `◈ **UTWO-DM**  ┃  ${lastPollStatus}  ·  ${realtimeState}  ·  ${cryptoState}  ·  ล่าสุด: ${lastStr}`
     );
     return;
   }
@@ -1132,10 +1235,14 @@ client.once(Events.ClientReady, async (readyClient) => {
   console.log(
     `[UTWO-DM] เริ่มดัก X Chat อัตโนมัติทุก ${CONFIG.pollIntervalSec} วินาทีในเซิร์ฟเวอร์ "${guild.name}"`
   );
+
+  // เชื่อม X Real-time Activity Stream (ถ้ามี X_BEARER_TOKEN)
+  startActivityStream();
 });
 
 process.on("SIGINT", () => {
   if (pollTimer) clearInterval(pollTimer);
+  if (streamAbortController) streamAbortController.abort();
   if (webhookServer) webhookServer.close();
   client.destroy();
   process.exit(0);

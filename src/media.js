@@ -100,23 +100,49 @@ async function downloadMediaBytes(url, fallbackName = "media", expectedMime = ""
   };
 }
 
-/** ดึงลิงก์ไฟล์ .gif จริงจากหน้าเว็บ Klipy / Tenor / Giphy */
+/** ดึงลิงก์ไฟล์ .gif / .webp / .mp4 จริงจาก Discord embed หรือหน้าเว็บ Klipy / Tenor / Giphy */
 async function resolveGifPageToDirectUrl(pageUrl, embeds = []) {
-  // 1) ลองดูจาก Discord embed ก่อน
+  // 1) ดึงจาก Discord embed ก่อน (รองรับทั้ง image, thumbnail, video และ proxyURL ของ Klipy/Tenor/Giphy)
+  const embedCandidates = [];
   for (const emb of embeds || []) {
-    const candidates = [
+    const raw = [
       emb && emb.image && emb.image.url,
+      emb && emb.image && emb.image.proxyURL,
       emb && emb.thumbnail && emb.thumbnail.url,
+      emb && emb.thumbnail && emb.thumbnail.proxyURL,
+      emb && emb.video && emb.video.url,
+      emb && emb.video && emb.video.proxyURL,
       emb && emb.data && emb.data.image && emb.data.image.url,
       emb && emb.data && emb.data.thumbnail && emb.data.thumbnail.url,
+      emb && emb.data && emb.data.video && emb.data.video.url,
     ].filter(Boolean);
+    embedCandidates.push(...raw);
+  }
 
-    for (const c of candidates) {
-      if (/\.gif(?:\?|$)/i.test(c)) return c;
+  // เรียงลำดับความน่าใช้: .gif ก่อน → .webp → .mp4 → รูปอื่น
+  for (const c of embedCandidates) {
+    if (/\.gif(?:\?|$)/i.test(c)) return c;
+  }
+  for (const c of embedCandidates) {
+    if (/\.webp(?:\?|$)/i.test(c)) return c;
+  }
+  for (const c of embedCandidates) {
+    if (/\.mp4(?:\?|$)/i.test(c)) {
+      // ลองดูว่า Klipy มีไฟล์ .gif คู่กันไหม (เปลี่ยน .mp4 → .gif)
+      if (/klipy\.com/i.test(c)) {
+        const gifTry = c.replace(/\.mp4(\?.*)?$/i, ".gif$1");
+        try {
+          const head = await fetch(gifTry, { method: "HEAD" });
+          if (head.ok) return gifTry;
+        } catch {
+          // ใช้ .mp4 เดิม
+        }
+      }
+      return c;
     }
   }
 
-  // 2) ดึง HTML ของหน้า Klipy / Tenor / Giphy แล้วหา og:image หรือ .gif URL
+  // 2) ดึง HTML ของหน้า Klipy / Tenor / Giphy แล้วหา og:image / static.klipy.com / .gif URL
   try {
     const res = await fetch(pageUrl, {
       redirect: "follow",
@@ -126,55 +152,53 @@ async function resolveGifPageToDirectUrl(pageUrl, embeds = []) {
         Accept: "text/html,application/xhtml+xml",
       },
     });
-    if (!res.ok) return null;
-    const contentType = res.headers.get("content-type") || "";
-    if (isSupportedMediaMime(contentType, res.url)) {
-      return res.url;
-    }
-
-    const html = await res.text();
-
-    // หาลิงก์ .gif จาก meta tags (og:image / twitter:image)
-    const metaPatterns = [
-      /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i,
-      /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i,
-      /<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i,
-      /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:image["']/i,
-    ];
-    for (const re of metaPatterns) {
-      const m = html.match(re);
-      if (m && m[1] && /^https?:\/\//i.test(m[1])) {
-        const decoded = m[1].replace(/&amp;/g, "&");
-        if (/\.gif(?:\?|$)/i.test(decoded)) return decoded;
+    if (res.ok) {
+      const contentType = res.headers.get("content-type") || "";
+      if (isSupportedMediaMime(contentType, res.url)) {
+        return res.url;
       }
-    }
 
-    // หา URL .gif โดยตรงใน HTML/JSON ของหน้าเว็บ (เช่น static.klipy.com / media.tenor.com / media.giphy.com)
-    const gifUrlMatch = html.match(
-      /https?:\/\/[^\s"'\\<>]+\.gif(?:\?[^\s"'\\<>]*)?/i
-    );
-    if (gifUrlMatch && gifUrlMatch[0]) {
-      return gifUrlMatch[0].replace(/\\u002F/g, "/").replace(/&amp;/g, "&");
-    }
+      const html = await res.text();
 
-    // Fallback: ใช้ og:image แม้ไม่ได้ลงท้าย .gif (เช่น webp/png)
-    for (const re of metaPatterns) {
-      const m = html.match(re);
-      if (m && m[1] && /^https?:\/\//i.test(m[1])) {
-        return m[1].replace(/&amp;/g, "&");
+      const metaPatterns = [
+        /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i,
+        /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i,
+        /<meta[^>]+property=["']og:video["'][^>]+content=["']([^"']+)["']/i,
+        /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:video["']/i,
+        /<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i,
+        /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']twitter:image["']/i,
+      ];
+      for (const re of metaPatterns) {
+        const m = html.match(re);
+        if (m && m[1] && /^https?:\/\//i.test(m[1])) {
+          const decoded = m[1].replace(/&amp;/g, "&");
+          if (/\.gif(?:\?|$)/i.test(decoded)) return decoded;
+        }
+      }
+
+      const gifUrlMatch = html.match(
+        /https?:\/\/[^\s"'\\<>]+\.gif(?:\?[^\s"'\\<>]*)?/i
+      );
+      if (gifUrlMatch && gifUrlMatch[0]) {
+        return gifUrlMatch[0].replace(/\\u002F/g, "/").replace(/&amp;/g, "&");
+      }
+
+      for (const re of metaPatterns) {
+        const m = html.match(re);
+        if (m && m[1] && /^https?:\/\//i.test(m[1])) {
+          return m[1].replace(/&amp;/g, "&");
+        }
       }
     }
   } catch (err) {
     console.warn("[UTWO-DM] ดึงลิงก์ GIF จากหน้าเว็บไม่สำเร็จ:", err.message);
   }
 
-  // 3) Fallback สุดท้าย: ใช้ thumbnail ของ Discord embed
-  for (const emb of embeds || []) {
-    const thumb =
-      (emb && emb.thumbnail && emb.thumbnail.url) ||
-      (emb && emb.image && emb.image.url);
-    if (thumb) return thumb;
-  }
+  // 3) Fallback สุดท้าย: ใช้ candidate แรกจาก Discord embed
+  if (embedCandidates.length > 0) return embedCandidates[0];
+  console.warn(
+    `[UTWO-DM] ไม่พบไฟล์ GIF จาก ${pageUrl} (embeds: ${embeds ? embeds.length : 0})`
+  );
   return null;
 }
 

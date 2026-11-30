@@ -1,5 +1,7 @@
 require("dotenv").config();
 
+const http = require("http");
+const crypto = require("crypto");
 const {
   Client,
   GatewayIntentBits,
@@ -45,6 +47,7 @@ const CONFIG = {
   maxConversations: Math.min(Math.max(Number(process.env.MAX_DM_RESULTS) || 15, 1), 100),
   showSelfRepliesFromX:
     String(process.env.SHOW_SELF_REPLIES_FROM_X || "true").toLowerCase() !== "false",
+  webhookPort: Number(process.env.PORT) || 3000,
 };
 
 function validateConfig() {
@@ -114,9 +117,13 @@ const client = new Client({
 });
 
 let isPolling = false;
+let pendingInstantPoll = false;
 let lastPollAt = null;
 let lastPollStatus = "กำลังเริ่มต้น...";
+let lastWebhookAt = null;
 let pollTimer = null;
+let webhookServer = null;
+let activeGuild = null;
 
 // ================= ฟังก์ชันช่วยจัดการข้อความและผู้ใช้ =================
 
@@ -667,7 +674,142 @@ async function pollXChat(guild) {
     console.error("[UTWO-DM] เกิดข้อผิดพลาดตอนเช็ก X Chat:", err.message);
   } finally {
     isPolling = false;
+    if (pendingInstantPoll && activeGuild) {
+      pendingInstantPoll = false;
+      setTimeout(() => pollXChat(activeGuild), 300);
+    }
   }
+}
+
+/** สั่งดึงแชททันทีเมื่อ X Webhook ยิงเข้ามา (1-2 วินาที) */
+function triggerInstantSync(reason = "webhook") {
+  if (!activeGuild) return;
+  console.log(`[UTWO-DM] รับสัญญาณเรียลไทม์ (${reason}) — กำลังดึงแชททันที`);
+  if (isPolling) {
+    pendingInstantPoll = true;
+    return;
+  }
+  pollXChat(activeGuild);
+}
+
+// ================= X Webhook HTTP Server (/x-webhook) =================
+
+function verifyXWebhookSignature(rawBody, signatureHeader) {
+  if (!CONFIG.xConsumerSecret || !signatureHeader) return false;
+  const expected =
+    "sha256=" +
+    crypto
+      .createHmac("sha256", CONFIG.xConsumerSecret)
+      .update(rawBody)
+      .digest("base64");
+
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(String(signatureHeader), "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function startWebhookServer() {
+  const server = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+
+    // Health check
+    if (req.method === "GET" && (reqUrl.pathname === "/" || reqUrl.pathname === "/health")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          status: "ok",
+          bot: "UTWO-DM",
+          webhook: "/x-webhook",
+          lastWebhookAt,
+        })
+      );
+      return;
+    }
+
+    // X Webhook CRC Challenge (GET /x-webhook?crc_token=...)
+    if (req.method === "GET" && reqUrl.pathname === "/x-webhook") {
+      const crcToken = reqUrl.searchParams.get("crc_token");
+      if (!crcToken) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Missing crc_token" }));
+        return;
+      }
+      if (!CONFIG.xConsumerSecret) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Missing X_CONSUMER_SECRET" }));
+        return;
+      }
+
+      const hmac = crypto
+        .createHmac("sha256", CONFIG.xConsumerSecret)
+        .update(crcToken)
+        .digest("base64");
+
+      console.log("[UTWO-DM] ตอบรับ X Webhook CRC Challenge สำเร็จ");
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ response_token: `sha256=${hmac}` }));
+      return;
+    }
+
+    // X Webhook Inbound Events (POST /x-webhook)
+    if (req.method === "POST" && reqUrl.pathname === "/x-webhook") {
+      const chunks = [];
+      let total = 0;
+      req.on("data", (chunk) => {
+        total += chunk.length;
+        if (total <= 2 * 1024 * 1024) chunks.push(chunk);
+      });
+      req.on("end", () => {
+        const rawBody = Buffer.concat(chunks);
+        const sig =
+          req.headers["x-twitter-webhooks-signature"] ||
+          req.headers["x-x-webhooks-signature"];
+
+        if (sig && !verifyXWebhookSignature(rawBody, sig)) {
+          console.warn("[UTWO-DM] ปฏิเสธ Webhook ที่ลายเซ็นไม่ถูกต้อง");
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Invalid signature" }));
+          return;
+        }
+
+        // ตอบ 200 OK ให้ X ทันทีเพื่อไม่ให้ timeout
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+
+        lastWebhookAt = new Date();
+        let eventType = "x_event";
+        try {
+          const parsed = JSON.parse(rawBody.toString("utf8") || "{}");
+          eventType =
+            parsed.event_type ||
+            parsed.type ||
+            Object.keys(parsed).slice(0, 3).join(",") ||
+            "x_event";
+        } catch {
+          // ignore
+        }
+
+        triggerInstantSync(`webhook:${eventType}`);
+      });
+      return;
+    }
+
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "Not found" }));
+  });
+
+  server.listen(CONFIG.webhookPort, "0.0.0.0", () => {
+    console.log(
+      `[UTWO-DM] เปิด X Webhook Server แล้วที่พอร์ต ${CONFIG.webhookPort} (path: /x-webhook)`
+    );
+  });
+
+  server.on("error", (err) => {
+    console.error("[UTWO-DM] เปิด Webhook Server ไม่สำเร็จ:", err.message);
+  });
+
+  return server;
 }
 
 // ================= รับข้อความจาก Discord ส่งกลับเข้า X Chat =================
@@ -830,6 +972,10 @@ client.once(Events.ClientReady, async (readyClient) => {
 
   const category = await ensureCategory(guild);
   await ensureGuideChannel(guild, category);
+  activeGuild = guild;
+
+  // เปิด HTTP Server สำหรับรับ X Webhook (/x-webhook) แบบเรียลไทม์
+  webhookServer = startWebhookServer();
 
   // หา X User ID ของแอคหลักถ้ายังไม่มี (กรณีใช้ OAuth 2.0)
   if (!myXUserId) {
@@ -863,6 +1009,7 @@ client.once(Events.ClientReady, async (readyClient) => {
 
 process.on("SIGINT", () => {
   if (pollTimer) clearInterval(pollTimer);
+  if (webhookServer) webhookServer.close();
   client.destroy();
   process.exit(0);
 });

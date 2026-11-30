@@ -1,0 +1,16 @@
+{
+  "name": "x-dm-discord-bot",
+  "version": "1.0.0",
+  "description": "Discord Bot bridge for X (Twitter) Direct Messages with per-customer channels and two-way replies",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.18.0",
+    "dotenv": "^16.4.7"
+  }
+}

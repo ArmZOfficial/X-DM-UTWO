@@ -328,41 +328,68 @@ class XChatEngine {
       const eventId = String(ev.id || ev.sequenceId || "");
       if (!eventId) continue;
 
-      // ดาวน์โหลดและถอดรหัสรูป/GIF ที่ลูกค้าส่งมา (ถ้ามี)
+      // ดาวน์โหลดและถอดรหัสรูป/GIF/ไฟล์ที่ลูกค้าส่งมา (รองรับทั้ง mediaHashKey, mediaHashes และ legacy/url)
       const decryptedFiles = [];
-      if (item.originalB64 && attachments.length > 0) {
-        for (const att of attachments) {
-          if (!att || !att.mediaHashKey) continue;
-          try {
-            const encryptedBytes = await this.xApi.downloadChatMedia(
-              conversationId,
-              att.mediaHashKey
-            );
-            const plainBytes = this.chat.decryptFile({
-              encrypted: encryptedBytes,
-              eventB64: item.originalB64,
-              mediaHashKey: att.mediaHashKey,
-            });
-            decryptedFiles.push({
-              bytes: Buffer.from(plainBytes),
-              filename: att.filename || "attachment.png",
-            });
-          } catch (err) {
-            console.warn(
-              `[UTWO-DM] ถอดรหัสไฟล์แนบ (${att.mediaHashKey}) ไม่สำเร็จ:`,
-              err.message
-            );
+      const extraLinks = [];
+      const seenKeys = new Set();
+
+      const tryDecryptMediaKey = async (mediaHashKey, filename = "attachment.png") => {
+        if (!mediaHashKey || seenKeys.has(mediaHashKey) || !item.originalB64) return;
+        seenKeys.add(mediaHashKey);
+        try {
+          const encryptedBytes = await this.xApi.downloadChatMedia(
+            conversationId,
+            mediaHashKey
+          );
+          const plainBytes = this.chat.decryptFile({
+            encrypted: encryptedBytes,
+            eventB64: item.originalB64,
+            mediaHashKey,
+          });
+          decryptedFiles.push({
+            bytes: Buffer.from(plainBytes),
+            filename,
+          });
+        } catch (err) {
+          console.warn(
+            `[UTWO-DM] ถอดรหัสไฟล์แนบ (${mediaHashKey}) ไม่สำเร็จ:`,
+            err.message
+          );
+        }
+      };
+
+      for (const att of attachments) {
+        if (!att) continue;
+        if (att.mediaHashKey) {
+          await tryDecryptMediaKey(att.mediaHashKey, att.filename || "attachment.png");
+        } else if (att.legacyMediaUrlHttps) {
+          extraLinks.push(att.legacyMediaUrlHttps);
+        } else if (att.url) {
+          extraLinks.push(att.url);
+        } else if (att.postUrl) {
+          extraLinks.push(att.postUrl);
+        }
+      }
+
+      if (Array.isArray(ev.mediaHashes)) {
+        for (const mh of ev.mediaHashes) {
+          if (mh && mh.mediaHashKey) {
+            await tryDecryptMediaKey(mh.mediaHashKey, "media.png");
           }
         }
       }
+
+      const combinedText = [String(text || "").trim(), ...extraLinks]
+        .filter(Boolean)
+        .join("\n");
 
       messages.push({
         id: eventId,
         sequenceId: ev.sequenceId ? String(ev.sequenceId) : eventId,
         conversationId,
         senderId: ev.senderId ? String(ev.senderId) : "",
-        text: String(text || "").trim(),
-        hasAttachments: attachments.length > 0,
+        text: combinedText,
+        hasAttachments: attachments.length > 0 && extraLinks.length === 0,
         files: decryptedFiles,
         createdAt: ev.createdAtMsec
           ? new Date(Number(ev.createdAtMsec)).toISOString()

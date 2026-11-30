@@ -124,6 +124,7 @@ let lastWebhookAt = null;
 let pollTimer = null;
 let webhookServer = null;
 let activeGuild = null;
+const pendingOAuthStates = new Map(); // state -> { codeVerifier, redirectUri, createdAt }
 
 // ================= ฟังก์ชันช่วยจัดการข้อความและผู้ใช้ =================
 
@@ -721,9 +722,129 @@ function startWebhookServer() {
           status: "ok",
           bot: "UTWO-DM",
           webhook: "/x-webhook",
+          oauth: "/oauth/start",
           lastWebhookAt,
         })
       );
+      return;
+    }
+
+    // OAuth 2.0 Start (กดเปิดครั้งเดียวเพื่ออนุญาต scope dm.read สำหรับ X Webhook Subscription)
+    if (req.method === "GET" && reqUrl.pathname === "/oauth/start") {
+      if (!CONFIG.xClientId) {
+        res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+        res.end("<h3>ยังไม่ได้ใส่ X_CLIENT_ID ในตัวแปรระบบบน MinNu.Cloud</h3>");
+        return;
+      }
+
+      const proto = req.headers["x-forwarded-proto"] || "https";
+      const host = req.headers["x-forwarded-host"] || req.headers.host;
+      const redirectUri =
+        process.env.X_OAUTH2_REDIRECT_URI || `${proto}://${host}/oauth/callback`;
+
+      const state = crypto.randomBytes(16).toString("hex");
+      const codeVerifier = crypto.randomBytes(32).toString("base64url");
+      const codeChallenge = crypto
+        .createHash("sha256")
+        .update(codeVerifier)
+        .digest("base64url");
+
+      pendingOAuthStates.set(state, {
+        codeVerifier,
+        redirectUri,
+        createdAt: Date.now(),
+      });
+
+      const params = new URLSearchParams({
+        response_type: "code",
+        client_id: CONFIG.xClientId,
+        redirect_uri: redirectUri,
+        scope: "dm.read dm.write users.read tweet.read offline.access",
+        state,
+        code_challenge: codeChallenge,
+        code_challenge_method: "S256",
+      });
+
+      const authUrl = `https://x.com/i/oauth2/authorize?${params.toString()}`;
+      res.writeHead(302, { Location: authUrl });
+      res.end();
+      return;
+    }
+
+    // OAuth 2.0 Callback
+    if (req.method === "GET" && reqUrl.pathname === "/oauth/callback") {
+      const code = reqUrl.searchParams.get("code");
+      const state = reqUrl.searchParams.get("state");
+      const errParam = reqUrl.searchParams.get("error");
+
+      if (errParam) {
+        res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<h3>ยกเลิกหรือเกิดข้อผิดพลาดจาก X: ${errParam}</h3>`);
+        return;
+      }
+
+      const saved = state ? pendingOAuthStates.get(state) : null;
+      if (!code || !saved) {
+        res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+        res.end("<h3>Session หมดอายุหรือไม่ถูกต้อง กรุณาเปิด /oauth/start ใหม่อีกครั้ง</h3>");
+        return;
+      }
+      pendingOAuthStates.delete(state);
+
+      (async () => {
+        try {
+          const headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+          };
+          if (CONFIG.xClientSecret) {
+            const basic = Buffer.from(
+              `${CONFIG.xClientId}:${CONFIG.xClientSecret}`
+            ).toString("base64");
+            headers.Authorization = `Basic ${basic}`;
+          }
+
+          const body = new URLSearchParams({
+            code,
+            grant_type: "authorization_code",
+            client_id: CONFIG.xClientId,
+            redirect_uri: saved.redirectUri,
+            code_verifier: saved.codeVerifier,
+          });
+
+          const tokenRes = await fetch("https://api.x.com/2/oauth2/token", {
+            method: "POST",
+            headers,
+            body: body.toString(),
+          });
+          const tokenText = await tokenRes.text();
+          let tokenData = null;
+          try {
+            tokenData = JSON.parse(tokenText);
+          } catch {
+            tokenData = null;
+          }
+
+          if (!tokenRes.ok || !tokenData || !tokenData.access_token) {
+            res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(`<h3>แลก Token ไม่สำเร็จ (${tokenRes.status})</h3><pre>${tokenText}</pre>`);
+            return;
+          }
+
+          store.setOAuth2Tokens({
+            accessToken: tokenData.access_token,
+            refreshToken: tokenData.refresh_token || "",
+          });
+          console.log("[UTWO-DM] ยืนยันสิทธิ์ OAuth 2.0 (dm.read) สำเร็จแล้ว!");
+
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          res.end(
+            "<h2>ยืนยันสิทธิ์ OAuth 2.0 (dm.read) สำเร็จแล้ว!</h2><p>ปิดหน้านี้แล้วกลับไปกด <b>Create</b> ในหน้า Event subscriptions บน console.x.com ได้เลยครับ</p>"
+          );
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+          res.end(`<h3>เกิดข้อผิดพลาด</h3><pre>${err.message}</pre>`);
+        }
+      })();
       return;
     }
 

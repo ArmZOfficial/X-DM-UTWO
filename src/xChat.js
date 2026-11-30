@@ -476,7 +476,7 @@ class XChatEngine {
           .update(f.bytes)
           .digest("base64");
 
-        const { sessionId, mediaHashKey } =
+        const { sessionId, mediaHashKey, conversationId: uploadConvId } =
           await this.xApi.initializeChatMediaUpload(conversationId, encSize);
 
         attachmentDescriptors.push({
@@ -492,6 +492,8 @@ class XChatEngine {
         preparedUploads.push({
           sessionId,
           mediaHashKey,
+          uploadConvId,
+          encSize,
           bytes: f.bytes,
         });
       }
@@ -522,12 +524,18 @@ class XChatEngine {
         eventB64: payload.eventB64,
         mediaHashKey: item.mediaHashKey,
       });
+      // total_bytes ตอน initialize ต้องตรงกับขนาดที่อัปโหลดจริง ไม่งั้น X ตอบ 400
+      if (encryptedBytes.length !== item.encSize) {
+        throw new Error(
+          `ขนาดไฟล์เข้ารหัสไม่ตรง (${encryptedBytes.length} != ${item.encSize})`
+        );
+      }
 
       const numParts = Math.max(1, Math.ceil(encryptedBytes.length / CHUNK_SIZE));
       for (let i = 0; i < numParts; i++) {
         const chunk = encryptedBytes.subarray(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
         await this.xApi.appendChatMediaChunk(item.sessionId, {
-          conversationId,
+          conversationId: item.uploadConvId,
           mediaHashKey: item.mediaHashKey,
           segmentIndex: i,
           chunkBytes: chunk,
@@ -535,7 +543,7 @@ class XChatEngine {
       }
 
       await this.xApi.finalizeChatMediaUpload(item.sessionId, {
-        conversationId,
+        conversationId: item.uploadConvId,
         mediaHashKey: item.mediaHashKey,
         numParts,
       });

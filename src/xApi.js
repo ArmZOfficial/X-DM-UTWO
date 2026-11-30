@@ -29,7 +29,6 @@ class XApiClient {
     this.clientId = clientId;
     this.clientSecret = clientSecret;
     this.onTokenRefresh = onTokenRefresh;
-    this.chatMediaAppendMode = null;
   }
 
   hasOAuth2() {
@@ -183,7 +182,12 @@ class XApiClient {
     if (!res.ok) {
       const detail =
         (parsed && (parsed.detail || parsed.title || parsed.error)) || bodyText;
-      const err = new Error(`X API Error (${res.status}): ${detail}`);
+      // แนบ errors[] ไว้ด้วย เพราะ detail มักเป็นแค่ "Bad Request"
+      const extra =
+        parsed && Array.isArray(parsed.errors)
+          ? ` ${JSON.stringify(parsed.errors).slice(0, 400)}`
+          : "";
+      const err = new Error(`X API Error (${res.status}): ${detail}${extra}`);
       err.status = res.status;
       err.body = parsed || bodyText;
       throw err;
@@ -318,144 +322,35 @@ class XApiClient {
         `Initialize media upload ไม่คืนค่า session_id/media_hash_key: ${JSON.stringify(res.data)}`
       );
     }
-    return { sessionId: String(sessionId), mediaHashKey: String(mediaHashKey) };
+    return {
+      sessionId: String(sessionId),
+      mediaHashKey: String(mediaHashKey),
+      // append/finalize ต้องใช้ conversation_id แบบ canonical ที่ X คืนมา
+      conversationId: String(payload.conversation_id || conversationId),
+    };
   }
 
   async appendChatMediaChunk(
     sessionId,
     { conversationId, mediaHashKey, segmentIndex, chunkBytes }
   ) {
-    const baseUrl = `https://api.x.com/2/chat/media/upload/${encodeURIComponent(sessionId)}/append`;
-    if (this.hasOAuth2() && !this.oauth2AccessToken && this.oauth2RefreshToken) {
-      await this.refreshOAuth2Token();
-    }
-
-    const base64Media = Buffer.from(chunkBytes).toString("base64");
-
-    const strategies = [
+    // ตาม docs: JSON body, media เป็น base64, segment_index เริ่มที่ 0 (สูงสุด 999)
+    const res = await this.request(
+      "POST",
+      `https://api.x.com/2/chat/media/upload/${encodeURIComponent(sessionId)}/append`,
       {
-        name: "json_base64_0based",
-        run: async () => {
-          const authHeader = this.hasOAuth2()
-            ? `Bearer ${this.oauth2AccessToken}`
-            : this.buildOAuthHeader("POST", baseUrl, {});
-          return fetch(baseUrl, {
-            method: "POST",
-            headers: {
-              Authorization: authHeader,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              conversation_id: conversationId,
-              media_hash_key: mediaHashKey,
-              segment_index: Number(segmentIndex),
-              media: base64Media,
-            }),
-          });
+        jsonBody: {
+          conversation_id: conversationId,
+          media_hash_key: mediaHashKey,
+          segment_index: Number(segmentIndex),
+          media: Buffer.from(chunkBytes).toString("base64"),
         },
-      },
-      {
-        name: "json_base64_1based",
-        run: async () => {
-          const authHeader = this.hasOAuth2()
-            ? `Bearer ${this.oauth2AccessToken}`
-            : this.buildOAuthHeader("POST", baseUrl, {});
-          return fetch(baseUrl, {
-            method: "POST",
-            headers: {
-              Authorization: authHeader,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              conversation_id: conversationId,
-              media_hash_key: mediaHashKey,
-              segment_index: Number(segmentIndex) + 1,
-              media: base64Media,
-            }),
-          });
-        },
-      },
-      {
-        name: "multipart_query_params",
-        run: async () => {
-          const queryParams = {
-            conversation_id: conversationId,
-            media_hash_key: mediaHashKey,
-            segment_index: String(segmentIndex),
-          };
-          const authHeader = this.hasOAuth2()
-            ? `Bearer ${this.oauth2AccessToken}`
-            : this.buildOAuthHeader("POST", baseUrl, queryParams);
-          const qs = Object.entries(queryParams)
-            .map(([k, v]) => `${pctEncode(k)}=${pctEncode(v)}`)
-            .join("&");
-          const form = new FormData();
-          form.append(
-            "media",
-            new Blob([chunkBytes], { type: "application/octet-stream" }),
-            "chunk.bin"
-          );
-          return fetch(`${baseUrl}?${qs}`, {
-            method: "POST",
-            headers: { Authorization: authHeader },
-            body: form,
-          });
-        },
-      },
-      {
-        name: "multipart_part_id",
-        run: async () => {
-          const authHeader = this.hasOAuth2()
-            ? `Bearer ${this.oauth2AccessToken}`
-            : this.buildOAuthHeader("POST", baseUrl, {});
-          const form = new FormData();
-          form.append("conversation_id", conversationId);
-          form.append("media_hash_key", mediaHashKey);
-          form.append("part_id", String(Number(segmentIndex) + 1));
-          form.append(
-            "media",
-            new Blob([chunkBytes], { type: "application/octet-stream" }),
-            "chunk.bin"
-          );
-          return fetch(baseUrl, {
-            method: "POST",
-            headers: { Authorization: authHeader },
-            body: form,
-          });
-        },
-      },
-    ];
-
-    // ถ้าเคยจำ mode ที่ใช้ได้แล้ว ให้ลอง mode นั้นก่อน
-    const ordered = this.chatMediaAppendMode
-      ? [
-          ...strategies.filter((s) => s.name === this.chatMediaAppendMode),
-          ...strategies.filter((s) => s.name !== this.chatMediaAppendMode),
-        ]
-      : strategies;
-
-    const errors = [];
-    for (const strat of ordered) {
-      const res = await strat.run();
-      const text = await res.text();
-      if (res.ok) {
-        if (this.chatMediaAppendMode !== strat.name) {
-          this.chatMediaAppendMode = strat.name;
-          console.log(`[UTWO-DM] X Chat Media Append สำเร็จ (${strat.name})`);
-        }
-        try {
-          return text ? JSON.parse(text) : {};
-        } catch {
-          return {};
-        }
       }
-      errors.push(`${strat.name}:${res.status}:${text.slice(0, 120)}`);
-      if (res.status !== 400 && res.status !== 415 && res.status !== 422) {
-        break;
-      }
+    );
+    if (res.rateLimited) {
+      throw new Error("X Chat Media Append Rate Limit (429)");
     }
-
-    throw new Error(`Append media chunk failed [${errors.join(" | ")}]`);
+    return res.data;
   }
 
   async finalizeChatMediaUpload(
@@ -467,7 +362,7 @@ class XApiClient {
       jsonBody: {
         conversation_id: conversationId,
         media_hash_key: mediaHashKey,
-        num_parts: Number(numParts),
+        num_parts: String(numParts), // docs: numeric string
       },
     });
     if (res.rateLimited) {

@@ -150,7 +150,21 @@ async function ensureCategory(guild) {
         return existing;
       }
     } catch {
-      // หมวดหมู่ถูกลบไปแล้ว จะสร้างใหม่ด้านล่าง
+      // หมวดหมู่ถูกลบไปแล้ว จะค้นหาหรือสร้างใหม่ด้านล่าง
+    }
+  }
+
+  // ค้นหาหมวดหมู่เดิมที่มีอยู่แล้วในเซิร์ฟเวอร์ (กันสร้างซ้ำเวลารีเซ็ต/Redeploy)
+  const allChannels = await guild.channels.fetch();
+  for (const ch of allChannels.values()) {
+    if (
+      ch &&
+      ch.type === ChannelType.GuildCategory &&
+      (ch.name === "「 X-DM 」" || ch.name.toLowerCase().includes("x-dm"))
+    ) {
+      store.setCategoryId(ch.id);
+      console.log(`[UTWO-DM] พบหมวดหมู่เดิมและใช้งานต่อ: ${ch.name} (${ch.id})`);
+      return ch;
     }
   }
 
@@ -207,7 +221,7 @@ function buildGuideEmbed() {
     .setDescription(
       [
         "ระบบแจ้งเตือนและตอบกลับข้อความ X DM แบบแยกห้องลูกค้าอัตโนมัติ",
-        "────────────────────────────",
+        "──────────────────",
       ].join("\n")
     )
     .addFields(
@@ -265,17 +279,17 @@ async function ensureGuideChannel(guild, category) {
     }
   }
 
-  // เช็กว่ามีห้องคู่มืออยู่ในหมวดหมู่นี้แล้วหรือยัง (กันสร้างซ้ำถ้า state.json หาย)
+  // เช็กว่ามีห้องคู่มืออยู่ในเซิร์ฟเวอร์แล้วหรือยัง (กันสร้างซ้ำถ้า state.json หายหรือย้ายหมวดหมู่)
   const allChannels = await guild.channels.fetch();
   for (const ch of allChannels.values()) {
     if (
       ch &&
       ch.type === ChannelType.GuildText &&
-      ch.parentId === category.id &&
       (ch.name.includes("คู่มือ-x-dm") ||
         String(ch.topic || "").includes("[X-DM-GUIDE]"))
     ) {
       store.setGuideChannelId(ch.id);
+      console.log(`[UTWO-DM] พบห้องคู่มือเดิมและใช้งานต่อ: #${ch.name}`);
       return ch;
     }
   }
@@ -340,17 +354,18 @@ async function ensureCustomerChannel(guild, convId, customer) {
 
   const category = await ensureCategory(guild);
 
-  // 2) เผื่อกรณี state.json หาย ให้เช็กจาก topic ของห้องเดิมในหมวดหมู่ก่อน
+  // 2) ค้นหาห้องเดิมของลูกค้าคนนี้ในเซิร์ฟเวอร์ (กันสร้างซ้ำเวลารีเซ็ต/Redeploy)
+  const channelName = `dm-${sanitizeChannelName(customer.username || customer.id || convId)}`;
   const allChannels = await guild.channels.fetch();
   for (const ch of allChannels.values()) {
-    if (
-      ch &&
-      ch.type === ChannelType.GuildText &&
-      ch.parentId === category.id &&
-      parseConvIdFromTopic(ch.topic) === convId
-    ) {
-      store.linkConvChannel(convId, ch.id, customer);
-      return { channel: ch, isNew: false };
+    if (ch && ch.type === ChannelType.GuildText) {
+      const matchesTopic = parseConvIdFromTopic(ch.topic) === convId;
+      const matchesNameInCat =
+        ch.parentId === category.id && ch.name === channelName;
+      if (matchesTopic || matchesNameInCat) {
+        store.linkConvChannel(convId, ch.id, customer);
+        return { channel: ch, isNew: false };
+      }
     }
   }
 
@@ -358,7 +373,6 @@ async function ensureCustomerChannel(guild, convId, customer) {
   const label = customer.username
     ? `${customer.name} (@${customer.username})`
     : customer.name;
-  const channelName = `dm-${sanitizeChannelName(customer.username || customer.id || convId)}`;
   const chatUrl = `https://x.com/messages/${convId}`;
 
   const newChannel = await guild.channels.create({
@@ -523,7 +537,9 @@ client.on(Events.MessageCreate, async (message) => {
 
   // คำสั่งเช็กสถานะบอท / ส่งคู่มือซ้ำ (พิมพ์ได้ทุกห้อง)
   if (rawText === "!ping") {
-    const lastStr = lastPollAt ? lastPollAt.toLocaleTimeString("th-TH") : "ยังไม่ได้เช็ก";
+    const lastStr = lastPollAt
+      ? lastPollAt.toLocaleTimeString("th-TH", { timeZone: "Asia/Bangkok" })
+      : "ยังไม่ได้เช็ก";
     await message.reply(
       `◈ **UTWO-DM**  ┃  ออนไลน์ปกติ  ·  เช็กทุก ${CONFIG.pollIntervalSec} วินาที *(ล่าสุด: ${lastStr})*`
     );

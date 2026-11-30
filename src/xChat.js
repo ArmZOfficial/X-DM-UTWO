@@ -1,6 +1,8 @@
+const crypto = require("crypto");
+
 /**
  * X Chat Encryption Engine Wrapper (@xdevplatform/chat-xdk + juicebox-sdk)
- * ใช้ปลดล็อกคีย์ด้วย X Chat PIN, ถอดรหัสข้อความขาเข้า และเข้ารหัสข้อความตอบกลับ
+ * ใช้ปลดล็อกคีย์ด้วย X Chat PIN, ถอดรหัสข้อความ/ไฟล์ขาเข้า และเข้ารหัสข้อความ/GIF ตอบกลับ
  */
 
 function normalizeHex(str) {
@@ -326,6 +328,34 @@ class XChatEngine {
       const eventId = String(ev.id || ev.sequenceId || "");
       if (!eventId) continue;
 
+      // ดาวน์โหลดและถอดรหัสรูป/GIF ที่ลูกค้าส่งมา (ถ้ามี)
+      const decryptedFiles = [];
+      if (item.originalB64 && attachments.length > 0) {
+        for (const att of attachments) {
+          if (!att || !att.mediaHashKey) continue;
+          try {
+            const encryptedBytes = await this.xApi.downloadChatMedia(
+              conversationId,
+              att.mediaHashKey
+            );
+            const plainBytes = this.chat.decryptFile({
+              encrypted: encryptedBytes,
+              eventB64: item.originalB64,
+              mediaHashKey: att.mediaHashKey,
+            });
+            decryptedFiles.push({
+              bytes: Buffer.from(plainBytes),
+              filename: att.filename || "attachment.png",
+            });
+          } catch (err) {
+            console.warn(
+              `[UTWO-DM] ถอดรหัสไฟล์แนบ (${att.mediaHashKey}) ไม่สำเร็จ:`,
+              err.message
+            );
+          }
+        }
+      }
+
       messages.push({
         id: eventId,
         sequenceId: ev.sequenceId ? String(ev.sequenceId) : eventId,
@@ -333,6 +363,7 @@ class XChatEngine {
         senderId: ev.senderId ? String(ev.senderId) : "",
         text: String(text || "").trim(),
         hasAttachments: attachments.length > 0,
+        files: decryptedFiles,
         createdAt: ev.createdAtMsec
           ? new Date(Number(ev.createdAtMsec)).toISOString()
           : new Date().toISOString(),
@@ -343,8 +374,8 @@ class XChatEngine {
     return { rateLimited: false, messages };
   }
 
-  /** เข้ารหัสและส่งข้อความตอบกลับเข้า X Chat */
-  async sendEncryptedReply(conversationId, text) {
+  /** เข้ารหัสและส่งข้อความ (พร้อม GIF/รูปภาพถ้ามี) ตอบกลับเข้า X Chat */
+  async sendEncryptedReply(conversationId, text, files = []) {
     if (!this.isReady()) {
       throw new Error(
         "ยังไม่ได้ปลดล็อก X Chat (กรุณาใส่ X_CHAT_PIN ในตัวแปรระบบและรีสตาร์ทบอท)"
@@ -356,20 +387,100 @@ class XChatEngine {
       await this.fetchAndDecryptConversation(conversationId, 10);
     }
 
+    let attachmentDescriptors = null;
+    const preparedUploads = [];
+
+    if (Array.isArray(files) && files.length > 0) {
+      const { encryptedFileSize, detectImageDimensions } = await import(
+        "@xdevplatform/chat-xdk"
+      );
+      attachmentDescriptors = [];
+
+      for (const f of files) {
+        const encSize = encryptedFileSize(f.bytes.length);
+        let width = 0;
+        let height = 0;
+        if (f.isImage !== false) {
+          width = 480;
+          height = 480;
+          try {
+            const dims = detectImageDimensions(f.bytes);
+            if (dims && dims.width > 0 && dims.height > 0) {
+              width = dims.width;
+              height = dims.height;
+            }
+          } catch {
+            // ใช้ค่าเริ่มต้น 480x480 สำหรับรูปที่อ่านขนาดไม่ได้
+          }
+        }
+
+        const plaintextSha256 = crypto
+          .createHash("sha256")
+          .update(f.bytes)
+          .digest("base64");
+
+        const { sessionId, mediaHashKey } =
+          await this.xApi.initializeChatMediaUpload(conversationId, encSize);
+
+        attachmentDescriptors.push({
+          attachment_type: "media",
+          media_hash_key: mediaHashKey,
+          width,
+          height,
+          filesize_bytes: encSize,
+          filename: f.filename || "media.gif",
+          plaintext_sha256: plaintextSha256,
+        });
+
+        preparedUploads.push({
+          sessionId,
+          mediaHashKey,
+          bytes: f.bytes,
+        });
+      }
+    }
+
     const xdkConvId = this.xdkConvIdMap.get(conversationId) || conversationId;
+    const encryptParams = {
+      conversationId: xdkConvId,
+      text: String(text || ""),
+      ...(attachmentDescriptors ? { attachments: attachmentDescriptors } : {}),
+    };
+
     let payload;
     try {
-      payload = this.chat.encryptMessage({
-        conversationId: xdkConvId,
-        text,
-      });
-    } catch (err) {
-      // ลองโหลด key events ใหม่ 1 ครั้งเผื่อ conversation key ถูกหมุน (rotate)
+      payload = this.chat.encryptMessage(encryptParams);
+    } catch {
       await this.fetchAndDecryptConversation(conversationId, 15);
-      const refreshedConvId = this.xdkConvIdMap.get(conversationId) || xdkConvId;
-      payload = this.chat.encryptMessage({
-        conversationId: refreshedConvId,
-        text,
+      encryptParams.conversationId =
+        this.xdkConvIdMap.get(conversationId) || xdkConvId;
+      payload = this.chat.encryptMessage(encryptParams);
+    }
+
+    // เข้ารหัสและอัปโหลดไฟล์แต่ละชิ้นก่อนส่งข้อความ
+    const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB ต่อชิ้น
+    for (const item of preparedUploads) {
+      const encryptedBytes = this.chat.encryptFile({
+        file: item.bytes,
+        eventB64: payload.eventB64,
+        mediaHashKey: item.mediaHashKey,
+      });
+
+      const numParts = Math.max(1, Math.ceil(encryptedBytes.length / CHUNK_SIZE));
+      for (let i = 0; i < numParts; i++) {
+        const chunk = encryptedBytes.subarray(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
+        await this.xApi.appendChatMediaChunk(item.sessionId, {
+          conversationId,
+          mediaHashKey: item.mediaHashKey,
+          segmentIndex: i,
+          chunkBytes: chunk,
+        });
+      }
+
+      await this.xApi.finalizeChatMediaUpload(item.sessionId, {
+        conversationId,
+        mediaHashKey: item.mediaHashKey,
+        numParts,
       });
     }
 

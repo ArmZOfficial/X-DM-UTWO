@@ -281,6 +281,116 @@ class XApiClient {
     return res.data && res.data.data ? res.data.data : res.data;
   }
 
+  // ================= X Chat Encrypted Media (/2/chat/media/...) =================
+
+  async initializeChatMediaUpload(conversationId, totalBytes) {
+    const body = {
+      conversation_id: conversationId,
+      total_bytes: Number(totalBytes),
+    };
+
+    let res;
+    try {
+      res = await this.request(
+        "POST",
+        "https://api.x.com/2/chat/media/upload/initialize",
+        { jsonBody: body }
+      );
+    } catch (err) {
+      if (err.status === 404) {
+        res = await this.request("POST", "https://api.x.com/2/chat/media/upload", {
+          jsonBody: body,
+        });
+      } else {
+        throw err;
+      }
+    }
+
+    if (res.rateLimited) {
+      throw new Error("X Chat Media Upload Rate Limit (429)");
+    }
+    const payload = (res.data && res.data.data) || res.data || {};
+    const sessionId = payload.session_id || payload.id;
+    const mediaHashKey = payload.media_hash_key;
+    if (!sessionId || !mediaHashKey) {
+      throw new Error(
+        `Initialize media upload ไม่คืนค่า session_id/media_hash_key: ${JSON.stringify(res.data)}`
+      );
+    }
+    return { sessionId: String(sessionId), mediaHashKey: String(mediaHashKey) };
+  }
+
+  async appendChatMediaChunk(
+    sessionId,
+    { conversationId, mediaHashKey, segmentIndex, chunkBytes }
+  ) {
+    const baseUrl = `https://api.x.com/2/chat/media/upload/${encodeURIComponent(sessionId)}/append`;
+    if (this.hasOAuth2() && !this.oauth2AccessToken && this.oauth2RefreshToken) {
+      await this.refreshOAuth2Token();
+    }
+    const authHeader = this.hasOAuth2()
+      ? `Bearer ${this.oauth2AccessToken}`
+      : this.buildOAuthHeader("POST", baseUrl, {});
+
+    const form = new FormData();
+    form.append("conversation_id", conversationId);
+    form.append("media_hash_key", mediaHashKey);
+    form.append("segment_index", String(segmentIndex));
+    form.append(
+      "media",
+      new Blob([chunkBytes], { type: "application/octet-stream" }),
+      "chunk.bin"
+    );
+
+    const res = await fetch(baseUrl, {
+      method: "POST",
+      headers: { Authorization: authHeader },
+      body: form,
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(`Append media chunk error (${res.status}): ${text}`);
+    }
+    return text ? JSON.parse(text) : {};
+  }
+
+  async finalizeChatMediaUpload(
+    sessionId,
+    { conversationId, mediaHashKey, numParts }
+  ) {
+    const baseUrl = `https://api.x.com/2/chat/media/upload/${encodeURIComponent(sessionId)}/finalize`;
+    const res = await this.request("POST", baseUrl, {
+      jsonBody: {
+        conversation_id: conversationId,
+        media_hash_key: mediaHashKey,
+        num_parts: Number(numParts),
+      },
+    });
+    if (res.rateLimited) {
+      throw new Error("X Chat Media Finalize Rate Limit (429)");
+    }
+    return res.data;
+  }
+
+  async downloadChatMedia(conversationId, mediaHashKey) {
+    const baseUrl = `https://api.x.com/2/chat/media/${encodeURIComponent(conversationId)}/${encodeURIComponent(mediaHashKey)}`;
+    if (this.hasOAuth2() && !this.oauth2AccessToken && this.oauth2RefreshToken) {
+      await this.refreshOAuth2Token();
+    }
+    const authHeader = this.hasOAuth2()
+      ? `Bearer ${this.oauth2AccessToken}`
+      : this.buildOAuthHeader("GET", baseUrl, {});
+
+    const res = await fetch(baseUrl, {
+      method: "GET",
+      headers: { Authorization: authHeader },
+    });
+    if (!res.ok) {
+      throw new Error(`Download chat media error (${res.status})`);
+    }
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
   // ================= Legacy Unencrypted DM Fallback (/2/dm_events) =================
 
   async getRecentDmEvents(maxResults = 10) {

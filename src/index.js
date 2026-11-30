@@ -11,6 +11,7 @@ const {
 const { XApiClient } = require("./xApi");
 const { XChatEngine } = require("./xChat");
 const { StateStore } = require("./store");
+const { extractMediaFromDiscordMessage } = require("./media");
 
 // ================= อ่านและตรวจสอบค่า .env =================
 function cleanId(raw) {
@@ -466,6 +467,9 @@ async function ensureCustomerChannel(guild, convId, customer) {
 async function dispatchIncomingMessage(guild, { conv, msg, includesUsers = [] }) {
   const convId = msg.conversationId || (conv && conv.id);
   const isSelf = Boolean(myXUserId && msg.senderId && String(msg.senderId) === myXUserId);
+  const discordFiles = Array.isArray(msg.files)
+    ? msg.files.map((f) => ({ attachment: f.bytes, name: f.filename }))
+    : [];
 
   if (isSelf) {
     if (CONFIG.showSelfRepliesFromX && convId) {
@@ -477,10 +481,18 @@ async function dispatchIncomingMessage(guild, { conv, msg, includesUsers = [] })
             const selfEmbed = new EmbedBuilder()
               .setColor(0x3f3f46)
               .setAuthor({ name: "↳ ตอบกลับจากแอป X" })
-              .setDescription(truncate(msg.text || "↳ ส่งรูปภาพหรือไฟล์แนบ", 3500))
+              .setDescription(
+                truncate(
+                  msg.text || (discordFiles.length > 0 ? "↳ ส่งรูปภาพหรือ GIF" : "↳ ส่งรูปภาพหรือไฟล์แนบ"),
+                  3500
+                )
+              )
               .setFooter({ text: "UTWO-DM" })
               .setTimestamp(msg.createdAt ? new Date(msg.createdAt) : new Date());
-            await ch.send({ embeds: [selfEmbed] });
+            await ch.send({
+              embeds: [selfEmbed],
+              ...(discordFiles.length > 0 ? { files: discordFiles } : {}),
+            });
           }
         } catch (err) {
           console.warn("[UTWO-DM] ส่งประวัติการตอบจากแอป X ไม่สำเร็จ:", err.message);
@@ -500,10 +512,13 @@ async function dispatchIncomingMessage(guild, { conv, msg, includesUsers = [] })
   const chatUrl = `https://x.com/messages/${convId}`;
 
   let text = String(msg.text || "").trim();
-  if (msg.hasAttachments) {
+  if (msg.hasAttachments && discordFiles.length === 0) {
     text = text
       ? `${text}\n\n↳ มีรูปภาพหรือไฟล์แนบ — กดหัวข้อเพื่อเปิดดูบน X`
       : "↳ ลูกค้าส่งรูปภาพหรือไฟล์แนบ — กดหัวข้อเพื่อเปิดดูบน X";
+  }
+  if (!text && discordFiles.length > 0) {
+    text = "↳ ส่งไฟล์แนบ";
   }
   if (!text) text = "(ไม่มีข้อความ)";
 
@@ -522,6 +537,7 @@ async function dispatchIncomingMessage(guild, { conv, msg, includesUsers = [] })
 
   const messagePayload = {
     embeds: [dmEmbed],
+    ...(discordFiles.length > 0 ? { files: discordFiles } : {}),
     allowedMentions: {
       parse: [],
       roles: CONFIG.mentionRoleId ? [CONFIG.mentionRoleId] : [],
@@ -723,18 +739,12 @@ client.on(Events.MessageCreate, async (message) => {
     return;
   }
 
-  const parts = [];
-  if (rawText) parts.push(rawText);
-  if (message.attachments && message.attachments.size > 0) {
-    for (const att of message.attachments.values()) {
-      if (att.url) parts.push(att.url);
-    }
-  }
+  // ดึงไฟล์ GIF / รูปภาพ (ทั้งจาก Discord GIF Picker และไฟล์อัปโหลด)
+  const { files, remainingText } = await extractMediaFromDiscordMessage(message);
 
-  const replyText = parts.join("\n").trim();
-  if (!replyText) return;
+  if (!remainingText && files.length === 0) return;
 
-  if (replyText.length > 10000) {
+  if (remainingText.length > 10000) {
     await message.reply(
       "✕ **ส่งไม่สำเร็จ** : ข้อความยาวเกินลิมิตของ X DM (สูงสุด 10,000 ตัวอักษร)"
     );
@@ -742,7 +752,30 @@ client.on(Events.MessageCreate, async (message) => {
   }
 
   try {
-    const sent = await xChat.sendEncryptedReply(convId, replyText);
+    let sent;
+    try {
+      sent = await xChat.sendEncryptedReply(convId, remainingText, files);
+    } catch (mediaErr) {
+      if (files.length > 0) {
+        console.warn(
+          "[UTWO-DM] อัปโหลด GIF/รูปเข้า X Chat ไม่สำเร็จ กำลังส่งเป็นลิงก์แทน:",
+          mediaErr.message
+        );
+        const fallbackParts = [];
+        if (rawText) fallbackParts.push(rawText);
+        if (message.attachments && message.attachments.size > 0) {
+          for (const att of message.attachments.values()) {
+            if (att.url) fallbackParts.push(att.url);
+          }
+        }
+        const fallbackText = fallbackParts.join("\n").trim();
+        if (!fallbackText) throw mediaErr;
+        sent = await xChat.sendEncryptedReply(convId, fallbackText, []);
+      } else {
+        throw mediaErr;
+      }
+    }
+
     if (sent && sent.messageId) {
       store.markProcessed(sent.messageId);
     }
@@ -753,7 +786,9 @@ client.on(Events.MessageCreate, async (message) => {
       store.setConvNewestEvent(convId, String(returnedId));
     }
     await message.react("\u2714\uFE0F").catch(() => {});
-    console.log(`[UTWO-DM] ส่งตอบกลับเข้า X Chat (${convId}) โดย ${message.author.tag}`);
+    console.log(
+      `[UTWO-DM] ส่งตอบกลับเข้า X Chat (${convId}) โดย ${message.author.tag}${files.length > 0 ? ` (+${files.length} ไฟล์)` : ""}`
+    );
   } catch (err) {
     await message.reply(`✕ **ส่งไม่สำเร็จ** : \`${err.message}\``);
     console.error("[UTWO-DM] ส่งตอบกลับ X Chat ไม่สำเร็จ:", err.message);

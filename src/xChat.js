@@ -12,10 +12,12 @@ function normalizeHex(str) {
 
 function buildTokenLookup(record, rawResponse) {
   const map = new Map();
+  const addressToRealmId = new Map();
 
   const addEntry = (k, v) => {
-    if (!k || !v) return;
-    const val = String(v).trim();
+    if (!k || typeof v !== "string") return;
+    const val = v.trim();
+    if (!val) return;
     const rawKey = String(k).trim();
     map.set(rawKey, val);
     map.set(normalizeHex(rawKey), val);
@@ -26,6 +28,14 @@ function buildTokenLookup(record, rawResponse) {
     } catch {
       // ignore
     }
+  };
+
+  const extractTokenString = (val) => {
+    if (typeof val === "string") return val;
+    if (val && typeof val === "object") {
+      return val.token || val.auth_token || val.authToken || val.jwt || null;
+    }
+    return null;
   };
 
   const ingestSource = (src) => {
@@ -42,26 +52,63 @@ function buildTokenLookup(record, rawResponse) {
       for (const item of src) {
         if (!item || typeof item !== "object") continue;
         const k = item.key || item.realm_id || item.realmId || item.id || item.address;
-        const v = item.value || item.token || item.auth_token || item.authToken;
-        addEntry(k, v);
+        const v =
+          extractTokenString(item.value) ||
+          extractTokenString(item.token) ||
+          extractTokenString(item.auth_token) ||
+          extractTokenString(item.authToken);
+        if (k && v) {
+          addEntry(k, v);
+          if (addressToRealmId.has(k)) {
+            addEntry(addressToRealmId.get(k), v);
+          }
+        }
+        if (item.value && typeof item.value === "object") {
+          const nestedId = item.value.id || item.value.realm_id || item.value.realmId;
+          if (nestedId && v) addEntry(nestedId, v);
+        }
       }
       return;
     }
     if (typeof src === "object") {
-      if (src.token_map) ingestSource(src.token_map);
-      if (src.tokenMap) ingestSource(src.tokenMap);
-      if (src.key_store_token_map_json) ingestSource(src.key_store_token_map_json);
-      if (src.realms && Array.isArray(src.realms)) {
+      // เก็บคู่ address <-> realmId จาก realms ก่อน
+      if (Array.isArray(src.realms)) {
         for (const r of src.realms) {
-          if (r && typeof r === "object") {
-            addEntry(r.id || r.realm_id || r.address, r.token || r.auth_token);
+          if (!r || typeof r !== "object") continue;
+          const rid = r.id || r.realm_id || r.realmId;
+          if (r.address && rid) {
+            addressToRealmId.set(r.address, rid);
           }
+          const tok = extractTokenString(r);
+          if (rid && tok) addEntry(rid, tok);
         }
       }
-      // กรณีเป็น plain object { [realmId]: token }
+      if (src.key_store_token_map_json) ingestSource(src.key_store_token_map_json);
+      if (src.sdk_config) ingestSource(src.sdk_config);
+      if (src.token_map) ingestSource(src.token_map);
+      if (src.tokenMap) ingestSource(src.tokenMap);
+      if (src.chat_juicebox_config) ingestSource(src.chat_juicebox_config);
+      if (src.juicebox_config) ingestSource(src.juicebox_config);
+      // กรณีเป็น plain object { [realmId]: tokenString | { token } }
       for (const [k, v] of Object.entries(src)) {
-        if (typeof v === "string" && k !== "key_store_token_map_json" && k !== "sdk_config") {
-          addEntry(k, v);
+        if (
+          k === "key_store_token_map_json" ||
+          k === "sdk_config" ||
+          k === "realm_state_string" ||
+          k === "address" ||
+          k === "public_key" ||
+          k === "signing_public_key" ||
+          k === "identity_public_key_signature" ||
+          k === "id" ||
+          k === "user_id" ||
+          k === "public_key_version"
+        ) {
+          continue;
+        }
+        const tok = extractTokenString(v);
+        if (tok) {
+          addEntry(k, tok);
+          if (addressToRealmId.has(k)) addEntry(addressToRealmId.get(k), tok);
         }
       }
     }

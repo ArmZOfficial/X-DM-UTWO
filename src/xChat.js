@@ -354,16 +354,44 @@ class XChatEngine {
           ? `[แก้ไขข้อความ] ${content.updatedText || ""}`
           : content.text || "";
 
-      const attachments = Array.isArray(ev.attachments) ? ev.attachments : [];
+      const rawAttachments = [
+        ...(Array.isArray(ev.attachments) ? ev.attachments : []),
+        ...(Array.isArray(content.attachments) ? content.attachments : []),
+      ];
       const eventId = String(ev.id || ev.sequenceId || "");
       if (!eventId) continue;
 
-      // ดาวน์โหลดและถอดรหัสรูป/GIF/ไฟล์ที่ลูกค้าส่งมา (รองรับทั้ง mediaHashKey, mediaHashes และ legacy/url)
+      // ดาวน์โหลดและถอดรหัสรูป/GIF/เสียง/ไฟล์ที่ลูกค้าส่งมา (รองรับทั้ง flat, nested .media และ mediaHashes)
       const decryptedFiles = [];
       const extraLinks = [];
       const seenKeys = new Set();
+      let detectMimeTypeFn = null;
+      try {
+        const sdk = await import("@xdevplatform/chat-xdk");
+        if (typeof sdk.detectMimeType === "function") {
+          detectMimeTypeFn = sdk.detectMimeType;
+        }
+      } catch {
+        // ignore
+      }
 
-      const tryDecryptMediaKey = async (mediaHashKey, filename = "attachment.png") => {
+      const pickExtFromMime = (mime) => {
+        const m = String(mime || "").toLowerCase();
+        if (m.includes("gif")) return "gif";
+        if (m.includes("png")) return "png";
+        if (m.includes("webp")) return "webp";
+        if (m.includes("jpeg") || m.includes("jpg")) return "jpg";
+        if (m.includes("mp4")) return "mp4";
+        if (m.includes("webm")) return "webm";
+        if (m.includes("mpeg") || m.includes("mp3")) return "mp3";
+        if (m.includes("wav")) return "wav";
+        if (m.includes("ogg")) return "ogg";
+        if (m.includes("aac") || m.includes("m4a")) return "m4a";
+        if (m.includes("pdf")) return "pdf";
+        return "";
+      };
+
+      const tryDecryptMediaKey = async (mediaHashKey, rawFilename = "") => {
         if (!mediaHashKey || seenKeys.has(mediaHashKey) || !item.originalB64) return;
         seenKeys.add(mediaHashKey);
         try {
@@ -376,6 +404,14 @@ class XChatEngine {
             eventB64: item.originalB64,
             mediaHashKey,
           });
+          let filename = String(rawFilename || "").trim();
+          const detectedMime = detectMimeTypeFn ? detectMimeTypeFn(plainBytes) : "";
+          const detectedExt = pickExtFromMime(detectedMime);
+          if (!filename) {
+            filename = detectedExt ? `attachment.${detectedExt}` : "attachment.png";
+          } else if (!/\.[a-z0-9]{2,5}$/i.test(filename) && detectedExt) {
+            filename = `${filename}.${detectedExt}`;
+          }
           decryptedFiles.push({
             bytes: Buffer.from(plainBytes),
             filename,
@@ -388,28 +424,36 @@ class XChatEngine {
         }
       };
 
-      for (const att of attachments) {
-        if (!att) continue;
-        if (att.mediaHashKey) {
-          await tryDecryptMediaKey(att.mediaHashKey, att.filename || "attachment.png");
-        } else if (att.legacyMediaUrlHttps) {
-          extraLinks.push(att.legacyMediaUrlHttps);
-        } else if (att.url) {
+      for (const att of rawAttachments) {
+        if (!att || typeof att !== "object") continue;
+        // รองรับทั้งรูปแบบ flat (AttachmentInfo) และรูปแบบ nested (att.media / att.url / att.post)
+        const mediaObj = att.media && typeof att.media === "object" ? att.media : att;
+        const hashKey = mediaObj.mediaHashKey || mediaObj.media_hash_key;
+        const fname = mediaObj.filename || att.filename || "";
+        if (hashKey) {
+          await tryDecryptMediaKey(String(hashKey), fname);
+        } else if (mediaObj.legacyMediaUrlHttps || att.legacyMediaUrlHttps) {
+          extraLinks.push(mediaObj.legacyMediaUrlHttps || att.legacyMediaUrlHttps);
+        } else if (att.url && typeof att.url === "string") {
           extraLinks.push(att.url);
-        } else if (att.postUrl) {
-          extraLinks.push(att.postUrl);
+        } else if (att.url && typeof att.url === "object" && att.url.url) {
+          extraLinks.push(att.url.url);
+        } else if (att.postUrl || (att.post && att.post.postUrl)) {
+          extraLinks.push(att.postUrl || att.post.postUrl);
         }
       }
 
       if (Array.isArray(ev.mediaHashes)) {
         for (const mh of ev.mediaHashes) {
-          if (mh && mh.mediaHashKey) {
-            await tryDecryptMediaKey(mh.mediaHashKey, "media.png");
+          const hk = mh && (mh.mediaHashKey || mh.media_hash_key);
+          if (hk) {
+            await tryDecryptMediaKey(String(hk), "");
           }
         }
       }
 
-      const combinedText = [String(text || "").trim(), ...extraLinks]
+      const uniqueLinks = Array.from(new Set(extraLinks.filter(Boolean)));
+      const combinedText = [String(text || "").trim(), ...uniqueLinks]
         .filter(Boolean)
         .join("\n");
 
@@ -419,7 +463,7 @@ class XChatEngine {
         conversationId,
         senderId: ev.senderId ? String(ev.senderId) : "",
         text: combinedText,
-        hasAttachments: attachments.length > 0 && extraLinks.length === 0,
+        hasAttachments: rawAttachments.length > 0 && uniqueLinks.length === 0,
         files: decryptedFiles,
         createdAt: ev.createdAtMsec
           ? new Date(Number(ev.createdAtMsec)).toISOString()
@@ -431,19 +475,20 @@ class XChatEngine {
     return { rateLimited: false, messages };
   }
 
-  /** เข้ารหัสและส่งข้อความ (พร้อม GIF/รูปภาพถ้ามี) ตอบกลับเข้า X Chat */
-  async sendEncryptedReply(conversationId, text, files = []) {
-    if (!this.isReady()) {
-      throw new Error(
-        "ยังไม่ได้ปลดล็อก X Chat (กรุณาใส่ X_CHAT_PIN ในตัวแปรระบบและรีสตาร์ทบอท)"
-      );
-    }
+  /** แปลงชนิดไฟล์เป็น X Chat Thrift MediaType (1=IMAGE, 2=GIF, 3=VIDEO, 4=AUDIO, 5=FILE, 6=SVG) */
+  detectChatMediaType(file) {
+    const mime = String((file && file.contentType) || "").toLowerCase();
+    const name = String((file && file.filename) || "").toLowerCase();
+    if (mime.includes("gif") || name.endsWith(".gif")) return 2;
+    if (mime.includes("svg") || name.endsWith(".svg")) return 6;
+    if (mime.startsWith("image/") || /\.(png|jpe?g|webp)$/i.test(name)) return 1;
+    if (mime.startsWith("video/") || /\.(mp4|mov|webm)$/i.test(name)) return 3;
+    if (mime.startsWith("audio/") || /\.(mp3|wav|m4a|ogg|flac|aac)$/i.test(name)) return 4;
+    return 5;
+  }
 
-    // ถ้ายังไม่มี conversation key ในแคช (เช่น เพิ่งรีสตาร์ท) ให้โหลด key events ของห้องนี้ก่อน
-    if (!this.xdkConvIdMap.has(conversationId)) {
-      await this.fetchAndDecryptConversation(conversationId, 10);
-    }
-
+  /** เข้ารหัสและส่งข้อความชุดเดียว (1 batch) เข้า X Chat */
+  async sendSingleEncryptedBatch(conversationId, text, files = []) {
     let attachmentDescriptors = null;
     const preparedUploads = [];
 
@@ -454,10 +499,11 @@ class XChatEngine {
       attachmentDescriptors = [];
 
       for (const f of files) {
+        const mediaType = this.detectChatMediaType(f);
         const encSize = encryptedFileSize(f.bytes.length);
         let width = 0;
         let height = 0;
-        if (f.isImage !== false) {
+        if (mediaType === 1 || mediaType === 2) {
           width = 480;
           height = 480;
           try {
@@ -486,6 +532,7 @@ class XChatEngine {
           height,
           filesize_bytes: encSize,
           filename: f.filename || "media.gif",
+          media_type: mediaType,
           plaintext_sha256: plaintextSha256,
         });
 
@@ -516,15 +563,14 @@ class XChatEngine {
       payload = this.chat.encryptMessage(encryptParams);
     }
 
-    // เข้ารหัสและอัปโหลดไฟล์แต่ละชิ้นก่อนส่งข้อความ
-    const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB ต่อชิ้น (รองรับทั้ง JSON base64 และ multipart)
+    // เข้ารหัสและอัปโหลดไฟล์แต่ละชิ้นก่อนส่งข้อความ (3 MB ต่อชิ้น ตาม official chat-xdk)
+    const CHUNK_SIZE = 3 * 1024 * 1024;
     for (const item of preparedUploads) {
       const encryptedBytes = this.chat.encryptFile({
         file: item.bytes,
         eventB64: payload.eventB64,
         mediaHashKey: item.mediaHashKey,
       });
-      // total_bytes ตอน initialize ต้องตรงกับขนาดที่อัปโหลดจริง ไม่งั้น X ตอบ 400
       if (encryptedBytes.length !== item.encSize) {
         throw new Error(
           `ขนาดไฟล์เข้ารหัสไม่ตรง (${encryptedBytes.length} != ${item.encSize})`
@@ -553,6 +599,69 @@ class XChatEngine {
     return {
       messageId: payload.messageId,
       apiRes,
+    };
+  }
+
+  /** เข้ารหัสและส่งข้อความ (พร้อม GIF/รูป/เสียง/ไฟล์ถ้ามี) ตอบกลับเข้า X Chat */
+  async sendEncryptedReply(conversationId, text, files = []) {
+    if (!this.isReady()) {
+      throw new Error(
+        "ยังไม่ได้ปลดล็อก X Chat (กรุณาใส่ X_CHAT_PIN ในตัวแปรระบบและรีสตาร์ทบอท)"
+      );
+    }
+
+    // ถ้ายังไม่มี conversation key ในแคช (เช่น เพิ่งรีสตาร์ท) ให้โหลด key events ของห้องนี้ก่อน
+    if (!this.xdkConvIdMap.has(conversationId)) {
+      await this.fetchAndDecryptConversation(conversationId, 10);
+    }
+
+    if (!Array.isArray(files) || files.length === 0) {
+      return this.sendSingleEncryptedBatch(conversationId, text, []);
+    }
+
+    // ตามกฎของ X Chat SDK: รูป/GIF/วิดีโอ (media_type 1/2/3) ส่งรวมกันได้สูงสุด 10 ไฟล์ต่อข้อความ
+    // ส่วนเสียง/ไฟล์ทั่วไป/SVG (4/5/6) ต้องส่งแยกข้อความละ 1 ไฟล์
+    const visualFiles = [];
+    const singleFiles = [];
+    for (const f of files) {
+      const mt = this.detectChatMediaType(f);
+      if (mt === 1 || mt === 2 || mt === 3) {
+        visualFiles.push(f);
+      } else {
+        singleFiles.push(f);
+      }
+    }
+
+    const batches = [];
+    for (let i = 0; i < visualFiles.length; i += 10) {
+      batches.push(visualFiles.slice(i, i + 10));
+    }
+    for (const sf of singleFiles) {
+      batches.push([sf]);
+    }
+
+    const messageIds = [];
+    const returnedIds = [];
+    let lastResult = null;
+    for (let idx = 0; idx < batches.length; idx++) {
+      const batchText = idx === 0 ? text : "";
+      const res = await this.sendSingleEncryptedBatch(
+        conversationId,
+        batchText,
+        batches[idx]
+      );
+      lastResult = res;
+      if (res && res.messageId) messageIds.push(res.messageId);
+      const rid =
+        res && res.apiRes && (res.apiRes.id || res.apiRes.dm_event_id || res.apiRes.event_id);
+      if (rid) returnedIds.push(String(rid));
+    }
+
+    return {
+      messageId: lastResult ? lastResult.messageId : "",
+      messageIds,
+      returnedIds,
+      apiRes: lastResult ? lastResult.apiRes : null,
     };
   }
 }

@@ -247,7 +247,7 @@ class XApiClient {
   }
 
   async getChatConversationEvents(conversationId, maxResults = 25) {
-    const encodedId = encodeURIComponent(conversationId);
+    const encodedId = encodeURIComponent(String(conversationId).replaceAll(":", "-"));
     const res = await this.request(
       "GET",
       `https://api.x.com/2/chat/conversations/${encodedId}/events`,
@@ -269,12 +269,15 @@ class XApiClient {
   }
 
   async sendChatMessage(conversationId, payload) {
-    const encodedId = encodeURIComponent(conversationId);
+    const encodedId = encodeURIComponent(String(conversationId).replaceAll(":", "-"));
     const body = {
       message_id: payload.messageId,
       encoded_message_create_event: payload.encodedMessageCreateEvent,
       encoded_message_event_signature: payload.encodedMessageEventSignature,
     };
+    if (payload.xdkVersion) {
+      body.xdk_version = payload.xdkVersion;
+    }
     const res = await this.request(
       "POST",
       `https://api.x.com/2/chat/conversations/${encodedId}/messages`,
@@ -289,34 +292,25 @@ class XApiClient {
   // ================= X Chat Encrypted Media (/2/chat/media/...) =================
 
   async initializeChatMediaUpload(conversationId, totalBytes) {
+    // ตาม official chat-xdk: media upload endpoints ใช้ conversation_id รูปแบบ colon (A:B)
+    const convColon = String(conversationId).replaceAll("-", ":");
     const body = {
-      conversation_id: conversationId,
+      conversation_id: convColon,
       total_bytes: Number(totalBytes),
     };
 
-    let res;
-    try {
-      res = await this.request(
-        "POST",
-        "https://api.x.com/2/chat/media/upload/initialize",
-        { jsonBody: body }
-      );
-    } catch (err) {
-      if (err.status === 404) {
-        res = await this.request("POST", "https://api.x.com/2/chat/media/upload", {
-          jsonBody: body,
-        });
-      } else {
-        throw err;
-      }
-    }
+    const res = await this.request(
+      "POST",
+      "https://api.x.com/2/chat/media/upload/initialize",
+      { jsonBody: body }
+    );
 
     if (res.rateLimited) {
       throw new Error("X Chat Media Upload Rate Limit (429)");
     }
     const payload = (res.data && res.data.data) || res.data || {};
-    const sessionId = payload.session_id || payload.id;
-    const mediaHashKey = payload.media_hash_key;
+    const sessionId = payload.session_id || payload.sessionId || payload.id;
+    const mediaHashKey = payload.media_hash_key || payload.mediaHashKey;
     if (!sessionId || !mediaHashKey) {
       throw new Error(
         `Initialize media upload ไม่คืนค่า session_id/media_hash_key: ${JSON.stringify(res.data)}`
@@ -325,8 +319,10 @@ class XApiClient {
     return {
       sessionId: String(sessionId),
       mediaHashKey: String(mediaHashKey),
-      // append/finalize ต้องใช้ conversation_id แบบ canonical ที่ X คืนมา
-      conversationId: String(payload.conversation_id || conversationId),
+      conversationId: String(payload.conversation_id || payload.conversationId || convColon).replaceAll(
+        "-",
+        ":"
+      ),
     };
   }
 
@@ -339,14 +335,38 @@ class XApiClient {
       await this.refreshOAuth2Token();
     }
 
-    const sendMultipart = async (idx) => {
+    // ตาม official chat-xdk (examples/js/src/x-api.mjs):
+    // body เป็น JSON, conversation_id เป็นรูปแบบ colon (A:B), segment_index เป็น string ("0"), media เป็น base64
+    const convColon = String(conversationId).replaceAll("-", ":");
+    const b64 = Buffer.from(chunkBytes).toString("base64");
+
+    const sendJson = async (segVal) => {
+      const authHeader = this.hasOAuth2()
+        ? `Bearer ${this.oauth2AccessToken}`
+        : this.buildOAuthHeader("POST", baseUrl, {});
+      return fetch(baseUrl, {
+        method: "POST",
+        headers: {
+          Authorization: authHeader,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          conversation_id: convColon,
+          media_hash_key: mediaHashKey,
+          segment_index: segVal,
+          media: b64,
+        }),
+      });
+    };
+
+    const sendMultipart = async (segVal) => {
       const authHeader = this.hasOAuth2()
         ? `Bearer ${this.oauth2AccessToken}`
         : this.buildOAuthHeader("POST", baseUrl, {});
       const form = new FormData();
-      form.append("conversation_id", conversationId);
+      form.append("conversation_id", convColon);
       form.append("media_hash_key", mediaHashKey);
-      form.append("segment_index", String(idx));
+      form.append("segment_index", String(segVal));
       form.append(
         "media",
         new Blob([chunkBytes], { type: "application/octet-stream" }),
@@ -359,29 +379,10 @@ class XApiClient {
       });
     };
 
-    const sendJson = async (idx) => {
-      const authHeader = this.hasOAuth2()
-        ? `Bearer ${this.oauth2AccessToken}`
-        : this.buildOAuthHeader("POST", baseUrl, {});
-      return fetch(baseUrl, {
-        method: "POST",
-        headers: {
-          Authorization: authHeader,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          conversation_id: conversationId,
-          media_hash_key: mediaHashKey,
-          segment_index: Number(idx),
-          media: Buffer.from(chunkBytes).toString("base64"),
-        }),
-      });
-    };
-
     const strategies = [
-      { name: "multipart_0based", run: () => sendMultipart(Number(segmentIndex)) },
-      { name: "multipart_1based", run: () => sendMultipart(Number(segmentIndex) + 1) },
-      { name: "json_0based", run: () => sendJson(Number(segmentIndex)) },
+      { name: "json_str_colon", run: () => sendJson(String(segmentIndex)) },
+      { name: "json_num_colon", run: () => sendJson(Number(segmentIndex)) },
+      { name: "multipart_colon", run: () => sendMultipart(Number(segmentIndex)) },
     ];
 
     const ordered = this.chatMediaAppendMode
@@ -398,7 +399,7 @@ class XApiClient {
       if (res.ok) {
         if (this.chatMediaAppendMode !== strat.name) {
           this.chatMediaAppendMode = strat.name;
-          console.log(`[UTWO-DM] X Chat Media Append สำเร็จ (${strat.name}, conv=${conversationId})`);
+          console.log(`[UTWO-DM] X Chat Media Append สำเร็จ (${strat.name}, conv=${convColon})`);
         }
         try {
           return text ? JSON.parse(text) : {};
@@ -422,10 +423,11 @@ class XApiClient {
     sessionId,
     { conversationId, mediaHashKey, numParts }
   ) {
+    const convColon = String(conversationId).replaceAll("-", ":");
     const baseUrl = `https://api.x.com/2/chat/media/upload/${encodeURIComponent(sessionId)}/finalize`;
     const res = await this.request("POST", baseUrl, {
       jsonBody: {
-        conversation_id: conversationId,
+        conversation_id: convColon,
         media_hash_key: mediaHashKey,
         num_parts: String(numParts), // docs: numeric string
       },
@@ -437,7 +439,9 @@ class XApiClient {
   }
 
   async downloadChatMedia(conversationId, mediaHashKey) {
-    const baseUrl = `https://api.x.com/2/chat/media/${encodeURIComponent(conversationId)}/${encodeURIComponent(mediaHashKey)}`;
+    // ตาม official chat-xdk: download path ใช้รูปแบบ hyphen (A-B)
+    const convHyphen = String(conversationId).replaceAll(":", "-");
+    const baseUrl = `https://api.x.com/2/chat/media/${encodeURIComponent(convHyphen)}/${encodeURIComponent(mediaHashKey)}`;
     if (this.hasOAuth2() && !this.oauth2AccessToken && this.oauth2RefreshToken) {
       await this.refreshOAuth2Token();
     }

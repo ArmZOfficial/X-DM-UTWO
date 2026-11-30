@@ -1148,14 +1148,26 @@ client.on(Events.MessageCreate, async (message) => {
       }
     }
 
-    if (sent && sent.messageId) {
+    if (sent && Array.isArray(sent.messageIds)) {
+      for (const mid of sent.messageIds) {
+        if (mid) store.markProcessed(String(mid));
+      }
+    } else if (sent && sent.messageId) {
       store.markProcessed(sent.messageId);
     }
-    const returnedId =
-      sent && sent.apiRes && (sent.apiRes.id || sent.apiRes.dm_event_id || sent.apiRes.event_id);
-    if (returnedId) {
-      store.markProcessed(String(returnedId));
-      store.setConvNewestEvent(convId, String(returnedId));
+
+    if (sent && Array.isArray(sent.returnedIds) && sent.returnedIds.length > 0) {
+      for (const rid of sent.returnedIds) {
+        store.markProcessed(String(rid));
+        store.setConvNewestEvent(convId, String(rid));
+      }
+    } else {
+      const returnedId =
+        sent && sent.apiRes && (sent.apiRes.id || sent.apiRes.dm_event_id || sent.apiRes.event_id);
+      if (returnedId) {
+        store.markProcessed(String(returnedId));
+        store.setConvNewestEvent(convId, String(returnedId));
+      }
     }
     await message.react("\u2714\uFE0F").catch(() => {});
     console.log(

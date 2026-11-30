@@ -185,66 +185,67 @@ async function ensureCategory(guild) {
   }
 
   const created = await guild.channels.create({
-    name: "📩 X-DM",
+    name: "X-DM",
     type: ChannelType.GuildCategory,
     permissionOverwrites: overwrites,
-    reason: "หมวดหมู่สำหรับแยกแชทลูกค้า X (Twitter) DM",
+    reason: "หมวดหมู่สำหรับแยกแชทลูกค้า UTWO-DM",
   });
 
   store.setCategoryId(created.id);
-  console.log(`📁 สร้างหมวดหมู่ใหม่แล้ว: ${created.name} (${created.id})`);
+  console.log(`[UTWO-DM] สร้างหมวดหมู่ใหม่แล้ว: ${created.name} (${created.id})`);
   return created;
 }
 
 function buildGuideEmbed() {
   const roleText = CONFIG.mentionRoleId
     ? `<@&${CONFIG.mentionRoleId}>`
-    : "แอดมิน/ทีมงาน";
+    : "ทีมงาน";
 
   return new EmbedBuilder()
-    .setColor(0x1da1f2)
-    .setTitle("📖 คู่มือการใช้งานระบบแจ้งเตือน & ตอบกลับ X (Twitter) DM")
+    .setColor(0x18181b)
+    .setTitle("UTWO-DM  |  คู่มือการใช้งาน")
     .setDescription(
-      "บอทจะดึงแชท DM จาก X มาสร้างห้องแยกให้ลูกค้าแต่ละคนในหมวดหมู่นี้โดยอัตโนมัติ เพื่อให้ทีมงานอ่านและตอบกลับได้ทันทีจากใน Discord"
+      "ระบบดึงแชท DM จาก X มาสร้างห้องแยกตามลูกค้าแต่ละคนในหมวดหมู่นี้โดยอัตโนมัติ เพื่อให้ทีมงานอ่านและตอบกลับได้จากใน Discord ทันที"
     )
     .addFields(
       {
-        name: "1️⃣ เมื่อมีลูกค้าทัก DM เข้ามา",
+        name: "01 / การรับข้อความ",
         value: [
-          `• บอทจะสร้างห้องใหม่ชื่อ \`#dm-ชื่อลูกค้า\` แยกให้ 1 คนต่อ 1 ห้อง`,
-          `• แจ้งเตือนพร้อมแท็ก ${roleText} และแนบลิงก์เปิดแชทบน X`,
+          "- เมื่อลูกค้าทัก DM เข้ามา บอทจะสร้างห้อง `#dm-ชื่อลูกค้า` แยกให้ 1 คนต่อ 1 ห้อง",
+          `- แจ้งเตือนพร้อมแท็ก ${roleText} และแนบลิงก์เปิดแชทบน X`,
         ].join("\n"),
       },
       {
-        name: "2️⃣ วิธีตอบกลับลูกค้า (ส่งตรงไปที่ X DM)",
+        name: "02 / การตอบกลับลูกค้า",
         value: [
-          "• **พิมพ์ข้อความในห้องของลูกค้านั้นได้เลย** บอทจะส่งกลับเข้าแชท X ของลูกค้าทันที",
-          "• ขึ้น **`✅`** = ส่งถึงลูกค้าบน X สำเร็จ",
-          "• ขึ้น **`❌`** = ส่งไม่สำเร็จ (บอทจะบอกสาเหตุให้)",
-          "• สามารถแนบรูป/ไฟล์ได้ บอทจะส่งลิงก์ไฟล์ให้ลูกค้า",
+          "- **พิมพ์ข้อความในห้องของลูกค้านั้นได้เลย** บอทจะส่งตรงเข้า X DM ของลูกค้าทันที",
+          "- เมื่อส่งถึงลูกค้าแล้ว บอทจะติดเครื่องหมายยืนยันที่ข้อความนั้น (หากส่งไม่สำเร็จจะแจ้งเหตุผลใต้ข้อความ)",
+          "- หากแนบรูปหรือไฟล์ใน Discord บอทจะส่งลิงก์ไฟล์ให้ลูกค้า",
         ].join("\n"),
       },
       {
-        name: "3️⃣ คุยกันเองในทีม (ไม่ให้ส่งไปหาลูกค้า)",
+        name: "03 / คุยกันเองภายในทีม",
         value:
-          "• พิมพ์ **`//`** นำหน้าข้อความ เช่น `// เคสนี้เช็กยอดให้แล้ว` บอทจะไม่ส่งข้อความนี้ไปหาลูกค้า",
+          "- พิมพ์ `//` นำหน้าข้อความ เช่น `// เคสนี้เช็กยอดให้แล้ว` บอทจะไม่ส่งข้อความนี้ไปหาลูกค้า",
       },
       {
-        name: "4️⃣ คำสั่งที่ใช้ได้",
+        name: "04 / คำสั่ง",
         value: [
-          "• **`!close`** — ลบ/ปิดห้องลูกค้าเมื่อจบเคส *(ถ้าลูกค้าทักมาใหม่ บอทจะสร้างห้องใหม่ให้เอง)*",
-          "• **`!info`** — ดูชื่อลูกค้าและลิงก์เปิดแชทบน X",
-          "• **`!ping`** — เช็กสถานะบอทและเวลาดึงข้อความล่าสุด",
-          "• **`!guide`** — ให้บอทส่งคู่มือนี้ซ้ำอีกครั้ง",
+          "- `!close` — ลบ/ปิดห้องลูกค้าเมื่อจบเคส *(หากลูกค้าทักมาใหม่ บอทจะเปิดห้องใหม่ให้อัตโนมัติ)*",
+          "- `!info` — ดูข้อมูลลูกค้าและลิงก์เปิดแชทบน X",
+          "- `!ping` — เช็กสถานะบอทและรอบอัปเดตล่าสุด",
+          "- `!guide` — ส่งคู่มือนี้ซ้ำอีกครั้ง",
         ].join("\n"),
       },
       {
-        name: "5️⃣ การซิงก์เมื่อตอบจากแอป X",
+        name: "05 / ซิงก์ข้อความจากแอป X",
         value:
-          "• หากมีทีมงานตอบลูกค้าจากแอป/เว็บ X โดยตรง บอทจะนำข้อความนั้นมาลงในห้องลูกค้าด้วย (`↩️ ตอบกลับจากแอป X`) เพื่อไม่ให้ตอบซ้ำ",
+          "- หากมีทีมงานตอบลูกค้าจากแอปหรือเว็บ X โดยตรง บอทจะดึงข้อความนั้นมาแสดงในห้องลูกค้าด้วย (`ตอบกลับจากแอป X`) เพื่อไม่ให้ตอบซ้ำ",
       }
     )
-    .setFooter({ text: `อัปเดตอัตโนมัติทุก ${CONFIG.pollIntervalSec} วินาที • X Official API` })
+    .setFooter({
+      text: `UTWO-DM · อัปเดตอัตโนมัติทุก ${CONFIG.pollIntervalSec} วินาที`,
+    })
     .setTimestamp();
 }
 
@@ -303,20 +304,20 @@ async function ensureGuideChannel(guild, category) {
   }
 
   const guideChannel = await guild.channels.create({
-    name: "📖-คู่มือ-x-dm",
+    name: "คู่มือ-x-dm",
     type: ChannelType.GuildText,
     parent: category.id,
     position: 0,
-    topic: "คู่มือการใช้งานระบบแจ้งเตือนและตอบกลับ X (Twitter) DM [X-DM-GUIDE]",
+    topic: "UTWO-DM | คู่มือการใช้งานระบบแจ้งเตือนและตอบกลับ X DM [X-DM-GUIDE]",
     permissionOverwrites: overwrites,
-    reason: "สร้างห้องคู่มือสอนใช้งานบอท X-DM อัตโนมัติ",
+    reason: "สร้างห้องคู่มือสอนใช้งานบอท UTWO-DM อัตโนมัติ",
   });
 
   const sentMsg = await guideChannel.send({ embeds: [buildGuideEmbed()] });
   await sentMsg.pin().catch(() => {});
 
   store.setGuideChannelId(guideChannel.id);
-  console.log(`📖 สร้างห้องคู่มือและส่งวิธีใช้งานแล้ว: #${guideChannel.name}`);
+  console.log(`[UTWO-DM] สร้างห้องคู่มือแล้ว: #${guideChannel.name}`);
   return guideChannel;
 }
 
@@ -368,25 +369,25 @@ async function ensureCustomerChannel(guild, convId, customer) {
   store.linkConvChannel(convId, newChannel.id, customer);
 
   const welcomeEmbed = new EmbedBuilder()
-    .setColor(0x1da1f2)
-    .setTitle(`💬 ห้องแชทลูกค้า: ${truncate(label, 200)}`)
+    .setColor(0x18181b)
+    .setTitle(`ลูกค้า: ${truncate(label, 200)}`)
     .setURL(chatUrl)
     .setDescription(
       [
-        `• **ตอบลูกค้า:** พิมพ์ข้อความในห้องนี้ได้เลย บอทจะส่งเข้า X DM ของลูกค้าทันที (ขึ้น ✅ เมื่อส่งสำเร็จ)`,
-        `• **คุยกันเองในทีม (ไม่ส่งไป X):** พิมพ์ \`//\` นำหน้า เช่น \`// เดี๋ยวคนนี้ผมดูแลเอง\``,
-        `• **ปิด/ลบห้องนี้:** พิมพ์ \`!close\` *(ถ้าลูกค้าทักมาใหม่ บอทจะเปิดห้องใหม่ให้เอง)*`,
-        `• **ดูข้อมูล/ลิงก์แชท:** พิมพ์ \`!info\``,
+        `- **ตอบลูกค้า:** พิมพ์ข้อความในห้องนี้ได้เลย บอทจะส่งเข้า X DM ทันที`,
+        `- **คุยกันเองในทีม:** พิมพ์ \`//\` นำหน้า เช่น \`// เดี๋ยวคนนี้ผมดูแลเอง\``,
+        `- **ปิดห้อง:** พิมพ์ \`!close\` *(หากลูกค้าทักมาใหม่ บอทจะเปิดห้องใหม่ให้เอง)*`,
+        `- **ดูข้อมูล/ลิงก์แชท:** พิมพ์ \`!info\``,
       ].join("\n")
     )
-    .setFooter({ text: `Conversation ID: ${convId}` });
+    .setFooter({ text: `UTWO-DM · Conv ${convId}` });
 
   if (customer.profile_image_url) {
     welcomeEmbed.setThumbnail(customer.profile_image_url);
   }
 
   await newChannel.send({ embeds: [welcomeEmbed] });
-  console.log(`🆕 สร้างห้องใหม่ #${newChannel.name} สำหรับ ${label}`);
+  console.log(`[UTWO-DM] สร้างห้องใหม่ #${newChannel.name} สำหรับ ${label}`);
   return { channel: newChannel, isNew: true };
 }
 
@@ -436,14 +437,15 @@ async function pollXDirectMessages(guild) {
               const ch = await guild.channels.fetch(mapping.channelId);
               if (ch && ch.type === ChannelType.GuildText) {
                 const selfEmbed = new EmbedBuilder()
-                  .setColor(0x6b7280)
-                  .setAuthor({ name: "↩️ ตอบกลับจากแอป X (ทีมงาน/เจ้าของแอค)" })
-                  .setDescription(truncate(ev.text || "(ส่งรูปภาพ/ไฟล์แนบ)", 3500))
+                  .setColor(0x3f3f46)
+                  .setAuthor({ name: "ตอบกลับจากแอป X" })
+                  .setDescription(truncate(ev.text || "[ส่งรูปภาพหรือไฟล์แนบ]", 3500))
+                  .setFooter({ text: "UTWO-DM" })
                   .setTimestamp(ev.created_at ? new Date(ev.created_at) : new Date());
                 await ch.send({ embeds: [selfEmbed] });
               }
             } catch (err) {
-              console.warn("⚠️ ส่งประวัติการตอบจากแอป X ไม่สำเร็จ:", err.message);
+              console.warn("[UTWO-DM] ส่งประวัติการตอบจากแอป X ไม่สำเร็จ:", err.message);
             }
           }
         }
@@ -469,23 +471,23 @@ async function pollXDirectMessages(guild) {
 
       if (hasAttachments) {
         text = text
-          ? `${text}\n\n📎 *(มีรูปภาพหรือไฟล์แนบ — กดหัวข้อเพื่อเปิดดูใน X)*`
-          : "📎 *(ลูกค้าส่งรูปภาพหรือไฟล์แนบ — กดหัวข้อเพื่อเปิดดูใน X)*";
+          ? `${text}\n\n[มีรูปภาพหรือไฟล์แนบ — เปิดดูบน X]`
+          : "[ลูกค้าส่งรูปภาพหรือไฟล์แนบ — เปิดดูบน X]";
       }
       if (!text) text = "(ไม่มีข้อความ)";
 
       const dmEmbed = new EmbedBuilder()
-        .setColor(0x1da1f2)
+        .setColor(0x18181b)
         .setAuthor({
           name: senderLabel,
           iconURL: customer.profile_image_url || undefined,
           url: customer.username ? `https://x.com/${customer.username}` : chatUrl,
         })
-        .setTitle("📩 ข้อความใหม่จากลูกค้า")
+        .setTitle("ข้อความใหม่")
         .setURL(chatUrl)
         .setDescription(truncate(text, 3800))
         .setTimestamp(ev.created_at ? new Date(ev.created_at) : new Date())
-        .setFooter({ text: "พิมพ์ตอบในห้องนี้ได้เลย • คุยกันเองใส่ // นำหน้า" });
+        .setFooter({ text: "UTWO-DM · พิมพ์ตอบในห้องนี้ หรือใส่ // เพื่อคุยกันเอง" });
 
       const messagePayload = {
         embeds: [dmEmbed],
@@ -520,7 +522,7 @@ client.on(Events.MessageCreate, async (message) => {
   if (rawText === "!ping") {
     const lastStr = lastPollAt ? lastPollAt.toLocaleTimeString("th-TH") : "ยังไม่ได้เช็ก";
     await message.reply(
-      `🟢 บอทออนไลน์ปกติ! เช็ก X DM ทุก ${CONFIG.pollIntervalSec} วินาที (เช็กล่าสุด: ${lastStr})`
+      `[ONLINE] UTWO-DM ทำงานปกติ · เช็ก X DM ทุก ${CONFIG.pollIntervalSec} วินาที (ล่าสุด: ${lastStr})`
     );
     return;
   }
@@ -546,14 +548,14 @@ client.on(Events.MessageCreate, async (message) => {
   // คำสั่งปิดห้องลูกค้า
   if (rawText === "!close") {
     await message.reply(
-      "🗑️ กำลังปิดห้องนี้ใน 2 วินาที... *(ถ้าลูกค้าทักมาใหม่ บอทจะสร้างห้องใหม่ให้โดยอัตโนมัติ)*"
+      "กำลังปิดห้องนี้ใน 2 วินาที (หากลูกค้าทักมาใหม่ บอทจะเปิดห้องใหม่ให้อัตโนมัติ)"
     );
     store.unlinkChannel(message.channel.id);
     setTimeout(async () => {
       try {
-        await message.channel.delete("ปิดห้องลูกค้า X DM ด้วยคำสั่ง !close");
+        await message.channel.delete("ปิดห้องลูกค้า UTWO-DM ด้วยคำสั่ง !close");
       } catch (err) {
-        console.error("❌ ลบห้องไม่สำเร็จ:", err.message);
+        console.error("[UTWO-DM] ลบห้องไม่สำเร็จ:", err.message);
       }
     }, 2000);
     return;
@@ -567,7 +569,11 @@ client.on(Events.MessageCreate, async (message) => {
       : mapping.customerName || "ไม่ทราบชื่อ";
     const chatUrl = `https://x.com/messages/${convId}`;
     await message.reply(
-      `ℹ️ **ลูกค้า:** ${label}\n🔗 **เปิดแชทใน X:** ${chatUrl}\n💡 พิมพ์ตอบปกติเพื่อส่งไป X | คุยกันเองใส่ \`//\` นำหน้า | ปิดห้องพิมพ์ \`!close\``
+      [
+        `**ลูกค้า:** ${label}`,
+        `**แชทบน X:** ${chatUrl}`,
+        `**วิธีใช้:** พิมพ์ตอบปกติเพื่อส่งไป X | คุยกันเองใส่ \`//\` นำหน้า | ปิดห้องพิมพ์ \`!close\``,
+      ].join("\n")
     );
     return;
   }
@@ -585,8 +591,7 @@ client.on(Events.MessageCreate, async (message) => {
   if (!replyText) return;
 
   if (replyText.length > 10000) {
-    await message.react("❌").catch(() => {});
-    await message.reply("❌ ข้อความยาวเกินลิมิตของ X DM (สูงสุด 10,000 ตัวอักษร)");
+    await message.reply("[ส่งไม่สำเร็จ] ข้อความยาวเกินลิมิตของ X DM (สูงสุด 10,000 ตัวอักษร)");
     return;
   }
 
@@ -596,14 +601,13 @@ client.on(Events.MessageCreate, async (message) => {
       // บันทึก ID ที่เพิ่งส่งไว้ทันที กันรอบ Poll ถัดไปส่งซ้ำกลับมา
       store.markProcessed(sent.dm_event_id);
     }
-    await message.react("✅").catch(() => {});
+    await message.react("\u2714\uFE0F").catch(() => {});
     console.log(
-      `📤 ส่งตอบกลับเข้า X DM (${convId}) โดย ${message.author.tag}`
+      `[UTWO-DM] ส่งตอบกลับเข้า X DM (${convId}) โดย ${message.author.tag}`
     );
   } catch (err) {
-    await message.react("❌").catch(() => {});
-    await message.reply(`❌ ส่งเข้า X DM ไม่สำเร็จ: \`${err.message}\``);
-    console.error("❌ ส่งตอบกลับ X DM ไม่สำเร็จ:", err.message);
+    await message.reply(`[ส่งไม่สำเร็จ] \`${err.message}\``);
+    console.error("[UTWO-DM] ส่งตอบกลับ X DM ไม่สำเร็จ:", err.message);
   }
 });
 

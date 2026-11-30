@@ -788,7 +788,7 @@ client.once(Events.ClientReady, async (readyClient) => {
   // เตรียม X Chat Encryption Engine (ปลดล็อกด้วย X_CHAT_PIN)
   xChat = new XChatEngine({
     xApi,
-    myUserId,
+    myUserId: myXUserId,
     pin: CONFIG.xChatPin,
   });
 

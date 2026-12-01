@@ -9,6 +9,8 @@ const {
   PermissionFlagsBits,
   EmbedBuilder,
   Events,
+  SlashCommandBuilder,
+  MessageFlags,
 } = require("discord.js");
 const { XApiClient, parseRateLimitHeaders } = require("./xApi");
 const { XChatEngine } = require("./xChat");
@@ -346,7 +348,7 @@ function buildGuideEmbed() {
         value: [
           "› **พิมพ์ข้อความในห้องของลูกค้านั้นได้เลย** บอทจะส่งตรงเข้า X DM ของลูกค้าทันที",
           "› ส่งถึงลูกค้าแล้ว บอทจะติดเครื่องหมายยืนยันที่ข้อความนั้น *(หากส่งไม่สำเร็จจะแจ้งเหตุผลใต้ข้อความ)*",
-          "› หากแนบรูปหรือไฟล์ใน Discord บอทจะส่งลิงก์ไฟล์ให้ลูกค้า",
+          "› รองรับส่งรูปภาพ, GIF, สติกเกอร์, อิโมจิ และไฟล์แนบเข้ารหัสตรงเข้า X Chat",
         ].join("\n"),
       },
       {
@@ -355,14 +357,15 @@ function buildGuideEmbed() {
           "› พิมพ์ `//` นำหน้าข้อความ เช่น `// เคสนี้เช็กยอดให้แล้ว` บอทจะไม่ส่งข้อความนี้ไปหาลูกค้า",
       },
       {
-        name: "▸ 04  คำสั่งทั้งหมด",
+        name: "▸ 04  คำสั่งทั้งหมด (พิมพ์ / เพื่อดูเมนูเด้งพร้อมคำอธิบาย หรือใช้ ! ก็ได้)",
         value: [
-          "› `!close`  —  ลบ/ปิดห้องลูกค้าเมื่อจบเคส *(หากทักมาใหม่ บอทจะเปิดห้องใหม่ให้เอง)*",
-          "› `!info`  —  ดูข้อมูลลูกค้าและลิงก์เปิดแชทบน X",
-          "› `!ping`  —  เช็กสถานะบอท, โควต้า X API และรอบอัปเดตล่าสุด",
-          "› `!credit`  —  เช็กยอดเครดิต X API ที่เติมไว้ (USD)",
-          "› `!sync`  —  สั่งดึงแชททันที (หากไม่ได้ติดพัก Rate Limit)",
-          "› `!guide`  —  ส่งคู่มือนี้ซ้ำอีกครั้ง",
+          "› `/close` หรือ `!close`  —  ลบ/ปิดห้องลูกค้าเมื่อจบเคส *(หากทักมาใหม่ บอทจะเปิดห้องใหม่ให้เอง)*",
+          "› `/info` หรือ `!info`  —  ดูข้อมูลลูกค้าและลิงก์เปิดแชทบน X",
+          "› `/ping` หรือ `!ping`  —  เช็กสถานะบอท, โควต้า X API และรอบอัปเดตล่าสุด",
+          "› `/credit` หรือ `!credit`  —  เช็กยอดเครดิต X API ที่เติมไว้ (USD)",
+          "› `/sync` หรือ `!sync`  —  สั่งดึงแชททันที (หากไม่ได้ติดพัก Rate Limit)",
+          "› `/help` หรือ `!help`  —  ดูรายการคำสั่งทั้งหมด",
+          "› `/guide` หรือ `!guide`  —  ส่งคู่มือนี้ซ้ำอีกครั้ง",
         ].join("\n"),
       },
       {
@@ -372,9 +375,53 @@ function buildGuideEmbed() {
       }
     )
     .setFooter({
-      text: `UTWO-DM  ·  อัปเดตอัตโนมัติทุก ${CONFIG.pollIntervalSec} วินาที`,
+      text: CONFIG.xBearerToken
+        ? `UTWO-DM  ·  Real-time Stream + Fallback ทุก ${CONFIG.streamFallbackPollSec} วิ`
+        : `UTWO-DM  ·  อัปเดตอัตโนมัติทุก ${CONFIG.pollIntervalSec} วินาที`,
     })
     .setTimestamp();
+}
+
+async function syncGuideMessage(guideChannel) {
+  try {
+    const embed = buildGuideEmbed();
+    const pinned = await guideChannel.messages.fetchPinned().catch(() => null);
+    let guideMsg = null;
+
+    if (pinned) {
+      guideMsg = pinned.find(
+        (m) =>
+          m.author &&
+          m.author.id === client.user.id &&
+          Array.isArray(m.embeds) &&
+          m.embeds.some((e) => String(e.title || "").includes("คู่มือการใช้งาน"))
+      );
+    }
+
+    if (!guideMsg) {
+      const recent = await guideChannel.messages.fetch({ limit: 15 }).catch(() => null);
+      if (recent) {
+        guideMsg = recent.find(
+          (m) =>
+            m.author &&
+            m.author.id === client.user.id &&
+            Array.isArray(m.embeds) &&
+            m.embeds.some((e) => String(e.title || "").includes("คู่มือการใช้งาน"))
+        );
+      }
+    }
+
+    if (guideMsg) {
+      await guideMsg.edit({ embeds: [embed] });
+      console.log(`[UTWO-DM] อัปเดตข้อความคู่มือใน #${guideChannel.name} เป็นเวอร์ชันล่าสุดแล้ว`);
+    } else {
+      const sentMsg = await guideChannel.send({ embeds: [embed] });
+      await sentMsg.pin().catch(() => {});
+      console.log(`[UTWO-DM] ส่งและปักหมุดคู่มือใหม่ใน #${guideChannel.name} แล้ว`);
+    }
+  } catch (err) {
+    console.warn(`[UTWO-DM] อัปเดตข้อความคู่มือใน #${guideChannel.name} ไม่สำเร็จ:`, err.message);
+  }
 }
 
 async function ensureGuideChannel(guild, category) {
@@ -383,6 +430,7 @@ async function ensureGuideChannel(guild, category) {
     try {
       const existing = await guild.channels.fetch(savedId);
       if (existing && existing.type === ChannelType.GuildText) {
+        await syncGuideMessage(existing);
         return existing;
       }
     } catch {
@@ -401,6 +449,7 @@ async function ensureGuideChannel(guild, category) {
     ) {
       store.setGuideChannelId(ch.id);
       console.log(`[UTWO-DM] พบห้องคู่มือเดิมและใช้งานต่อ: #${ch.name}`);
+      await syncGuideMessage(ch);
       return ch;
     }
   }
@@ -500,8 +549,8 @@ async function ensureCustomerChannel(guild, convId, customer) {
       [
         `› **ตอบลูกค้า**  —  พิมพ์ข้อความในห้องนี้เพื่อส่งเข้า X DM ทันที`,
         `› **คุยกันเองในทีม**  —  ใส่ \`//\` นำหน้า เช่น \`// เดี๋ยวคนนี้ผมดูแลเอง\``,
-        `› **ปิดห้อง**  —  พิมพ์ \`!close\` *(หากทักมาใหม่ บอทจะเปิดห้องใหม่ให้เอง)*`,
-        `› **ดูข้อมูลแชท**  —  พิมพ์ \`!info\``,
+        `› **ปิดห้อง**  —  พิมพ์ \`/close\` หรือ \`!close\` *(หากทักมาใหม่ บอทจะเปิดห้องใหม่ให้เอง)*`,
+        `› **ดูข้อมูลแชท**  —  พิมพ์ \`/info\` หรือ \`!info\``,
       ].join("\n")
     )
     .setFooter({ text: `UTWO-DM  ·  Conv ${convId}` });
@@ -1723,6 +1772,294 @@ function startActivityStream() {
   void connect();
 }
 
+// ================= Slash Commands (/) และคำสั่งทั้งหมดของบอท =================
+
+const SLASH_COMMANDS = [
+  new SlashCommandBuilder()
+    .setName("ping")
+    .setDescription("เช็กสถานะบอท, โควต้า X API และสถานะ Real-time Stream"),
+  new SlashCommandBuilder()
+    .setName("credit")
+    .setDescription("เช็กยอดเครดิต X API ที่เติมไว้และเครดิตฟรีคงเหลือ (USD)"),
+  new SlashCommandBuilder()
+    .setName("sync")
+    .setDescription("สั่งดึงข้อความล่าสุดจาก X Chat ทันที"),
+  new SlashCommandBuilder()
+    .setName("info")
+    .setDescription("ดูข้อมูลลูกค้าและลิงก์เปิดแชทบน X (ใช้ในห้องลูกค้า)"),
+  new SlashCommandBuilder()
+    .setName("close")
+    .setDescription("ปิดและลบห้องลูกค้าเมื่อจบเคส (ใช้ในห้องลูกค้า)"),
+  new SlashCommandBuilder()
+    .setName("guide")
+    .setDescription("ส่งคู่มือการใช้งานบอท UTWO-DM"),
+  new SlashCommandBuilder()
+    .setName("help")
+    .setDescription("แสดงรายการคำสั่งทั้งหมดของบอท UTWO-DM"),
+];
+
+async function registerSlashCommands(guild) {
+  try {
+    await guild.commands.set(SLASH_COMMANDS.map((cmd) => cmd.toJSON()));
+    console.log(
+      `[UTWO-DM] ลงทะเบียน Slash Commands (/) สำเร็จแล้ว (${SLASH_COMMANDS.length} คำสั่ง — พิมพ์ / เพื่อเลือกคำสั่งพร้อมคำอธิบาย)`
+    );
+  } catch (err) {
+    console.warn(
+      `[UTWO-DM] ลงทะเบียน Slash Commands (/) ไม่สำเร็จ (เช็กว่าเชิญบอทพร้อม scope applications.commands แล้ว):`,
+      err.message
+    );
+  }
+}
+
+function resolveChannelConvId(channel) {
+  if (!channel) return null;
+  let convId = store.getConvIdByChannel(channel.id);
+  if (!convId && channel.topic) {
+    convId = parseConvIdFromTopic(channel.topic);
+    if (convId) {
+      store.linkConvChannel(convId, channel.id);
+    }
+  }
+  return convId || null;
+}
+
+function buildPingReply() {
+  const lastStr = lastPollAt
+    ? lastPollAt.toLocaleTimeString("th-TH", { timeZone: "Asia/Bangkok" })
+    : "ยังไม่ได้เช็ก";
+  const cryptoState =
+    xChat && xChat.isReady() ? "ปลดล็อก X Chat แล้ว" : "ยังไม่ปลดล็อก (ต้องใส่ X_CHAT_PIN)";
+  const effectiveSec = getEffectivePollIntervalSec();
+  const realtimeState = streamConnected
+    ? `Stream เรียลไทม์: ออนไลน์ (Fallback ${effectiveSec} วิ · หลุด ${streamReconnectCount} ครั้ง)`
+    : `โหมด Polling (ทุก ${effectiveSec} วิ)`;
+
+  const rlSnap = xApi.getRateLimitSnapshot("conversations");
+  const quotaText =
+    rlSnap && rlSnap.remaining !== null
+      ? `โควต้า X: ${rlSnap.remaining}/${rlSnap.limit || "?"}`
+      : "";
+  const cooldownText =
+    Date.now() < chatPollCooldownUntil
+      ? `พัก 429 ถึง ${formatBangkokTime(chatPollCooldownUntil)}`
+      : "";
+
+  const parts = [
+    lastPollStatus,
+    realtimeState,
+    quotaText,
+    cooldownText,
+    cryptoState,
+    `ล่าสุด: ${lastStr}`,
+  ].filter(Boolean);
+
+  return `◈ **UTWO-DM**  ┃  ${parts.join("  ·  ")}`;
+}
+
+async function buildCreditReply() {
+  const { rateLimited, rateLimit, credits } = await xApi.getUsageCredits();
+  if (rateLimited) {
+    const waitHint =
+      rateLimit && rateLimit.resetAtMs
+        ? ` (รีเซ็ตเวลา ${formatBangkokTime(rateLimit.resetAtMs)})`
+        : "";
+    return { content: `⏳ **โดน X API Rate Limit (429)** ตอนเช็กเครดิต${waitHint}` };
+  }
+
+  const fmtUsd = (n) => {
+    const num = Number(n) || 0;
+    return num < 0 ? `-$${Math.abs(num).toFixed(2)}` : `$${num.toFixed(2)}`;
+  };
+
+  const statusColor =
+    credits.totalBalance <= 0
+      ? 0xef4444
+      : credits.totalBalance < 5
+        ? 0xf59e0b
+        : 0x22c55e;
+
+  const creditEmbed = new EmbedBuilder()
+    .setColor(statusColor)
+    .setTitle("◈  X API Credits  ┃  ยอดเครดิตคงเหลือ")
+    .setURL("https://console.x.com")
+    .addFields(
+      {
+        name: "▸ ยอดใช้ได้รวม (Total)",
+        value: `**${fmtUsd(credits.totalBalance)} USD**`,
+        inline: true,
+      },
+      {
+        name: "▸ เครดิตที่เติมไว้ (Prepaid)",
+        value: `${fmtUsd(credits.prepaidBalance)} USD`,
+        inline: true,
+      },
+      {
+        name: "▸ เครดิตฟรี (Free)",
+        value: `${fmtUsd(credits.freeBalance)} USD`,
+        inline: true,
+      }
+    )
+    .setFooter({ text: "UTWO-DM  ·  กดหัวข้อเพื่อเปิด X Developer Console" })
+    .setTimestamp();
+
+  if (credits.freeGrants.length > 0) {
+    const grantLines = credits.freeGrants.slice(0, 5).map((g) => {
+      const expStr = g.expiresAt
+        ? new Date(g.expiresAt).toLocaleDateString("th-TH", {
+            timeZone: "Asia/Bangkok",
+            day: "2-digit",
+            month: "short",
+            year: "numeric",
+          })
+        : "ไม่หมดอายุ";
+      return `› ${fmtUsd(g.amount)} USD  *(หมดอายุ: ${expStr})*`;
+    });
+    creditEmbed.addFields({
+      name: "▸ รายละเอียด Free Grants",
+      value: grantLines.join("\n"),
+    });
+  }
+
+  return { embeds: [creditEmbed] };
+}
+
+function buildSyncReply(triggerSource = "manual:sync") {
+  if (Date.now() < chatPollCooldownUntil) {
+    return `⏳ **ติดพัก X API Rate Limit (429)** — ระบบจะดึงแชทใหม่อัตโนมัติเวลา **${formatBangkokTime(chatPollCooldownUntil)}**`;
+  }
+  triggerInstantSync(triggerSource);
+  return "▸ รับคำสั่งแล้ว กำลังดึงแชทล่าสุดจาก X Chat...";
+}
+
+function buildInfoReply(convId) {
+  const mapping = store.getChannelMappingByConv(convId) || {};
+  const label = mapping.customerUsername
+    ? `${mapping.customerName} (@${mapping.customerUsername})`
+    : mapping.customerName || "ไม่ทราบชื่อ";
+  const chatUrl = `https://x.com/messages/${convId}`;
+  return [
+    `◈ **ลูกค้า** : ${label}`,
+    `› **แชทบน X** : ${chatUrl}`,
+    `› **วิธีใช้** : พิมพ์ตอบปกติเพื่อส่งไป X  |  ใส่ \`//\` เพื่อคุยกันเอง  |  ปิดห้องพิมพ์ \`/close\` หรือ \`!close\``,
+  ].join("\n");
+}
+
+function buildHelpEmbed() {
+  return new EmbedBuilder()
+    .setColor(0x18181b)
+    .setTitle("◈  UTWO-DM  ┃  รายการคำสั่งทั้งหมด")
+    .setDescription(
+      "พิมพ์ **`/`** ในช่องแชทเพื่อให้ Discord เด้งเมนูคำสั่งพร้อมคำอธิบายอัตโนมัติ *(หรือพิมพ์ `!` นำหน้าแบบเดิมก็ได้เช่นกัน)*"
+    )
+    .addFields(
+      {
+        name: "▸ คำสั่งทั่วไป (ใช้ได้ทุกห้อง)",
+        value: [
+          "› `/ping` · `!ping` — เช็กสถานะบอท, โควต้า X API และ Activity Stream",
+          "› `/credit` · `!credit` — เช็กยอดเครดิต X API ที่เติมไว้ (USD)",
+          "› `/sync` · `!sync` — สั่งดึงแชทล่าสุดจาก X Chat ทันที",
+          "› `/guide` · `!guide` — ส่งคู่มือการใช้งานฉบับเต็ม",
+          "› `/help` · `!help` — แสดงรายการคำสั่งนี้",
+        ].join("\n"),
+      },
+      {
+        name: "▸ คำสั่งในห้องลูกค้า (#dm-...)",
+        value: [
+          "› `/info` · `!info` — ดูชื่อลูกค้าและลิงก์เปิดแชทบน X",
+          "› `/close` · `!close` — ปิด/ลบห้องลูกค้าเมื่อจบเคส",
+          "› `// ข้อความ` — โน้ตคุยกันเองในทีม (ไม่ส่งไปหาลูกค้า)",
+        ].join("\n"),
+      }
+    )
+    .setFooter({ text: "UTWO-DM" })
+    .setTimestamp();
+}
+
+client.on(Events.InteractionCreate, async (interaction) => {
+  if (!interaction.isChatInputCommand()) return;
+  if (interaction.guildId !== CONFIG.guildId) return;
+
+  const cmd = interaction.commandName;
+
+  try {
+    if (cmd === "ping") {
+      await interaction.reply({ content: buildPingReply() });
+      return;
+    }
+
+    if (cmd === "credit") {
+      await interaction.deferReply();
+      const payload = await buildCreditReply();
+      await interaction.editReply(payload);
+      return;
+    }
+
+    if (cmd === "sync") {
+      await interaction.reply({ content: buildSyncReply("manual:/sync") });
+      return;
+    }
+
+    if (cmd === "guide") {
+      await interaction.reply({ embeds: [buildGuideEmbed()] });
+      return;
+    }
+
+    if (cmd === "help") {
+      await interaction.reply({ embeds: [buildHelpEmbed()] });
+      return;
+    }
+
+    if (cmd === "info") {
+      const convId = resolveChannelConvId(interaction.channel);
+      if (!convId) {
+        await interaction.reply({
+          content: "✕ คำสั่ง `/info` ใช้ได้เฉพาะในห้องแชทลูกค้า (`#dm-...`) เท่านั้นครับ",
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      await interaction.reply({ content: buildInfoReply(convId) });
+      return;
+    }
+
+    if (cmd === "close") {
+      const convId = resolveChannelConvId(interaction.channel);
+      if (!convId) {
+        await interaction.reply({
+          content: "✕ คำสั่ง `/close` ใช้ได้เฉพาะในห้องแชทลูกค้า (`#dm-...`) เท่านั้นครับ",
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      await interaction.reply({
+        content:
+          "▸ กำลังปิดห้องนี้ใน 2 วินาที *(หากลูกค้าทักมาใหม่ บอทจะเปิดห้องใหม่ให้อัตโนมัติ)*",
+      });
+      const targetChannel = interaction.channel;
+      store.unlinkChannel(targetChannel.id);
+      setTimeout(async () => {
+        try {
+          await targetChannel.delete("ปิดห้องลูกค้า UTWO-DM ด้วยคำสั่ง /close");
+        } catch (err) {
+          console.error("[UTWO-DM] ลบห้องไม่สำเร็จ:", err.message);
+        }
+      }, 2000);
+      return;
+    }
+  } catch (err) {
+    console.error(`[UTWO-DM] คำสั่ง /${cmd} เกิดข้อผิดพลาด:`, err.message);
+    const errMsg = `✕ **เกิดข้อผิดพลาด** : \`${err.message}\``;
+    if (interaction.deferred || interaction.replied) {
+      await interaction.editReply({ content: errMsg }).catch(() => {});
+    } else {
+      await interaction
+        .reply({ content: errMsg, flags: MessageFlags.Ephemeral })
+        .catch(() => {});
+    }
+  }
+});
+
 // ================= รับข้อความจาก Discord ส่งกลับเข้า X Chat =================
 
 client.on(Events.MessageCreate, async (message) => {
@@ -1732,106 +2069,14 @@ client.on(Events.MessageCreate, async (message) => {
   const rawText = String(message.content || "").trim();
 
   if (rawText === "!ping") {
-    const lastStr = lastPollAt
-      ? lastPollAt.toLocaleTimeString("th-TH", { timeZone: "Asia/Bangkok" })
-      : "ยังไม่ได้เช็ก";
-    const cryptoState =
-      xChat && xChat.isReady() ? "ปลดล็อก X Chat แล้ว" : "ยังไม่ปลดล็อก (ต้องใส่ X_CHAT_PIN)";
-    const effectiveSec = getEffectivePollIntervalSec();
-    const realtimeState = streamConnected
-      ? `Stream เรียลไทม์: ออนไลน์ (Fallback ${effectiveSec} วิ · หลุด ${streamReconnectCount} ครั้ง)`
-      : `โหมด Polling (ทุก ${effectiveSec} วิ)`;
-
-    const rlSnap = xApi.getRateLimitSnapshot("conversations");
-    const quotaText =
-      rlSnap && rlSnap.remaining !== null
-        ? `โควต้า X: ${rlSnap.remaining}/${rlSnap.limit || "?"}`
-        : "";
-    const cooldownText =
-      Date.now() < chatPollCooldownUntil
-        ? `พัก 429 ถึง ${formatBangkokTime(chatPollCooldownUntil)}`
-        : "";
-
-    const parts = [
-      lastPollStatus,
-      realtimeState,
-      quotaText,
-      cooldownText,
-      cryptoState,
-      `ล่าสุด: ${lastStr}`,
-    ].filter(Boolean);
-
-    await message.reply(`◈ **UTWO-DM**  ┃  ${parts.join("  ·  ")}`);
+    await message.reply(buildPingReply());
     return;
   }
 
   if (rawText === "!credit" || rawText === "!credits") {
     try {
-      const { rateLimited, rateLimit, credits } = await xApi.getUsageCredits();
-      if (rateLimited) {
-        const waitHint =
-          rateLimit && rateLimit.resetAtMs
-            ? ` (รีเซ็ตเวลา ${formatBangkokTime(rateLimit.resetAtMs)})`
-            : "";
-        await message.reply(`⏳ **โดน X API Rate Limit (429)** ตอนเช็กเครดิต${waitHint}`);
-        return;
-      }
-
-      const fmtUsd = (n) => {
-        const num = Number(n) || 0;
-        return num < 0 ? `-$${Math.abs(num).toFixed(2)}` : `$${num.toFixed(2)}`;
-      };
-
-      const statusColor =
-        credits.totalBalance <= 0
-          ? 0xef4444
-          : credits.totalBalance < 5
-            ? 0xf59e0b
-            : 0x22c55e;
-
-      const creditEmbed = new EmbedBuilder()
-        .setColor(statusColor)
-        .setTitle("◈  X API Credits  ┃  ยอดเครดิตคงเหลือ")
-        .setURL("https://console.x.com")
-        .addFields(
-          {
-            name: "▸ ยอดใช้ได้รวม (Total)",
-            value: `**${fmtUsd(credits.totalBalance)} USD**`,
-            inline: true,
-          },
-          {
-            name: "▸ เครดิตที่เติมไว้ (Prepaid)",
-            value: `${fmtUsd(credits.prepaidBalance)} USD`,
-            inline: true,
-          },
-          {
-            name: "▸ เครดิตฟรี (Free)",
-            value: `${fmtUsd(credits.freeBalance)} USD`,
-            inline: true,
-          }
-        )
-        .setFooter({ text: "UTWO-DM  ·  กดหัวข้อเพื่อเปิด X Developer Console" })
-        .setTimestamp();
-
-      if (credits.freeGrants.length > 0) {
-        const grantLines = credits.freeGrants.slice(0, 5).map((g) => {
-          const expStr = g.expiresAt
-            ? new Date(g.expiresAt).toLocaleDateString("th-TH", {
-                timeZone: "Asia/Bangkok",
-                day: "2-digit",
-                month: "short",
-                year: "numeric",
-              })
-            : "ไม่หมดอายุ";
-          return `› ${fmtUsd(g.amount)} USD  *(หมดอายุ: ${expStr})*`;
-        });
-        creditEmbed.addFields({
-          name: "▸ รายละเอียด Free Grants",
-          value: grantLines.join("\n"),
-        });
-      }
-
-      await message.reply({ embeds: [creditEmbed] });
+      const payload = await buildCreditReply();
+      await message.reply(payload);
     } catch (err) {
       await message.reply(`✕ **เช็กเครดิตไม่สำเร็จ** : \`${err.message}\``);
       console.error("[UTWO-DM] เช็กเครดิต X API ไม่สำเร็จ:", err.message);
@@ -1840,14 +2085,7 @@ client.on(Events.MessageCreate, async (message) => {
   }
 
   if (rawText === "!sync") {
-    if (Date.now() < chatPollCooldownUntil) {
-      await message.reply(
-        `⏳ **ติดพัก X API Rate Limit (429)** — ระบบจะดึงแชทใหม่อัตโนมัติเวลา **${formatBangkokTime(chatPollCooldownUntil)}**`
-      );
-      return;
-    }
-    triggerInstantSync("manual:!sync");
-    await message.reply("▸ รับคำสั่งแล้ว กำลังดึงแชทล่าสุดจาก X Chat...");
+    await message.reply(buildSyncReply("manual:!sync"));
     return;
   }
 
@@ -1856,14 +2094,13 @@ client.on(Events.MessageCreate, async (message) => {
     return;
   }
 
-  // เช็กว่าห้องนี้เป็นห้องลูกค้า X DM หรือไม่
-  let convId = store.getConvIdByChannel(message.channel.id);
-  if (!convId && message.channel.topic) {
-    convId = parseConvIdFromTopic(message.channel.topic);
-    if (convId) {
-      store.linkConvChannel(convId, message.channel.id);
-    }
+  if (rawText === "!help") {
+    await message.reply({ embeds: [buildHelpEmbed()] });
+    return;
   }
+
+  // เช็กว่าห้องนี้เป็นห้องลูกค้า X DM หรือไม่
+  const convId = resolveChannelConvId(message.channel);
   if (!convId) return;
 
   // คุยกันเองในทีม (ขึ้นต้นด้วย //) → ไม่ส่งไปหาลูกค้า
@@ -1885,18 +2122,7 @@ client.on(Events.MessageCreate, async (message) => {
   }
 
   if (rawText === "!info") {
-    const mapping = store.getChannelMappingByConv(convId) || {};
-    const label = mapping.customerUsername
-      ? `${mapping.customerName} (@${mapping.customerUsername})`
-      : mapping.customerName || "ไม่ทราบชื่อ";
-    const chatUrl = `https://x.com/messages/${convId}`;
-    await message.reply(
-      [
-        `◈ **ลูกค้า** : ${label}`,
-        `› **แชทบน X** : ${chatUrl}`,
-        `› **วิธีใช้** : พิมพ์ตอบปกติเพื่อส่งไป X  |  ใส่ \`//\` เพื่อคุยกันเอง  |  ปิดห้องพิมพ์ \`!close\``,
-      ].join("\n")
-    );
+    await message.reply(buildInfoReply(convId));
     return;
   }
 
@@ -2031,6 +2257,7 @@ client.once(Events.ClientReady, async (readyClient) => {
 
   const category = await ensureCategory(guild);
   await ensureGuideChannel(guild, category);
+  await registerSlashCommands(guild);
   activeGuild = guild;
 
   // เปิด HTTP Server สำหรับรับ X Webhook (/x-webhook) แบบเรียลไทม์

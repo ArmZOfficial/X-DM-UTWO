@@ -10,7 +10,7 @@ const {
   EmbedBuilder,
   Events,
 } = require("discord.js");
-const { XApiClient } = require("./xApi");
+const { XApiClient, parseRateLimitHeaders } = require("./xApi");
 const { XChatEngine } = require("./xChat");
 const { StateStore } = require("./store");
 const {
@@ -49,7 +49,9 @@ const CONFIG = {
   // App-only Bearer Token สำหรับต่อ X Real-time Activity Stream (/2/activity/stream) เด้งใน ~1 วินาที
   xBearerToken: String(process.env.X_BEARER_TOKEN || "").trim(),
 
-  pollIntervalSec: Math.max(Number(process.env.POLL_INTERVAL_SEC) || 70, 65),
+  pollIntervalSec: Math.max(Number(process.env.POLL_INTERVAL_SEC) || 75, 65),
+  // เมื่อ Real-time Stream ออนไลน์อยู่ จะชะลอ Polling เป็นแค่ตัวสำรอง (ลดการกินโควต้า X API ~77%)
+  streamFallbackPollSec: Math.max(Number(process.env.STREAM_FALLBACK_POLL_SEC) || 300, 120),
   maxConversations: Math.min(Math.max(Number(process.env.MAX_DM_RESULTS) || 15, 1), 100),
   showSelfRepliesFromX:
     String(process.env.SHOW_SELF_REPLIES_FROM_X || "true").toLowerCase() !== "false",
@@ -102,6 +104,7 @@ const xApi = new XApiClient({
   consumerSecret: CONFIG.xConsumerSecret,
   accessToken: CONFIG.xAccessToken,
   accessTokenSecret: CONFIG.xAccessTokenSecret,
+  bearerToken: CONFIG.xBearerToken,
   clientId: CONFIG.xClientId,
   clientSecret: CONFIG.xClientSecret,
   oauth2AccessToken:
@@ -124,15 +127,47 @@ const client = new Client({
 
 let isPolling = false;
 let pendingInstantPoll = false;
+let pendingSyncAfterCooldown = false;
 let lastPollAt = null;
+let lastPollFinishedAt = 0;
 let lastPollStatus = "กำลังเริ่มต้น...";
 let lastWebhookAt = null;
 let pollTimer = null;
+let instantSyncTimer = null;
 let webhookServer = null;
 let activeGuild = null;
-let streamAbortController = null;
+let chatPollCooldownUntil = 0;
+let consecutiveRateLimits = 0;
+let lastRateLimitReason = "";
+let activeStream = null;
+let streamReconnectTimer = null;
+let streamStopped = false;
 let streamConnected = false;
+let streamReconnectCount = 0;
+let lastStreamDisconnectedAt = 0;
+let isShuttingDown = false;
 const pendingOAuthStates = new Map(); // state -> { codeVerifier, redirectUri, createdAt }
+const singleConvTimers = new Map(); // convId -> timeout handle
+const singleConvInFlight = new Set(); // convId currently syncing
+
+const INSTANT_SYNC_DEBOUNCE_MS = 2_000;
+const MIN_INSTANT_SYNC_GAP_MS = 5_000;
+const RATE_LIMIT_FALLBACK_STEPS_MS = [
+  60 * 1000,
+  180 * 1000,
+  300 * 1000,
+  600 * 1000,
+  900 * 1000,
+];
+const MAX_SINGLE_COOLDOWN_SLEEP_MS = 30 * 60 * 1000;
+
+function formatBangkokTime(ms) {
+  return new Date(ms).toLocaleTimeString("th-TH", { timeZone: "Asia/Bangkok" });
+}
+
+function getEffectivePollIntervalSec() {
+  return streamConnected ? CONFIG.streamFallbackPollSec : CONFIG.pollIntervalSec;
+}
 
 // ================= ฟังก์ชันช่วยจัดการข้อความและผู้ใช้ =================
 
@@ -324,7 +359,8 @@ function buildGuideEmbed() {
         value: [
           "› `!close`  —  ลบ/ปิดห้องลูกค้าเมื่อจบเคส *(หากทักมาใหม่ บอทจะเปิดห้องใหม่ให้เอง)*",
           "› `!info`  —  ดูข้อมูลลูกค้าและลิงก์เปิดแชทบน X",
-          "› `!ping`  —  เช็กสถานะบอทและรอบอัปเดตล่าสุด",
+          "› `!ping`  —  เช็กสถานะบอท, โควต้า X API และรอบอัปเดตล่าสุด",
+          "› `!sync`  —  สั่งดึงแชททันที (หากไม่ได้ติดพัก Rate Limit)",
           "› `!guide`  —  ส่งคู่มือนี้ซ้ำอีกครั้ง",
         ].join("\n"),
       },
@@ -505,10 +541,24 @@ async function dispatchIncomingMessage(guild, { conv, msg, includesUsers = [] })
               )
               .setFooter({ text: "UTWO-DM" })
               .setTimestamp(msg.createdAt ? new Date(msg.createdAt) : new Date());
-            await ch.send({
-              embeds: [selfEmbed],
-              ...(discordFiles.length > 0 ? { files: discordFiles } : {}),
-            });
+            try {
+              await ch.send({
+                embeds: [selfEmbed],
+                ...(discordFiles.length > 0 ? { files: discordFiles } : {}),
+              });
+            } catch (sendErr) {
+              if (discordFiles.length > 0) {
+                selfEmbed.setDescription(
+                  truncate(
+                    `${msg.text ? `${msg.text}\n\n` : ""}↳ แนบไฟล์ลง Discord ไม่สำเร็จ (${sendErr.message}) — เปิดดูบน X`,
+                    3500
+                  )
+                );
+                await ch.send({ embeds: [selfEmbed] });
+              } else {
+                throw sendErr;
+              }
+            }
           }
         } catch (err) {
           console.warn("[UTWO-DM] ส่งประวัติการตอบจากแอป X ไม่สำเร็จ:", err.message);
@@ -566,24 +616,122 @@ async function dispatchIncomingMessage(guild, { conv, msg, includesUsers = [] })
     messagePayload.content = `<@&${CONFIG.mentionRoleId}>`;
   }
 
-  await channel.send(messagePayload);
+  try {
+    await channel.send(messagePayload);
+  } catch (sendErr) {
+    if (discordFiles.length > 0) {
+      console.warn(
+        `[UTWO-DM] แนบไฟล์ลง Discord ไม่สำเร็จ (${sendErr.message}) — ส่งเฉพาะข้อความแทน`
+      );
+      dmEmbed.setDescription(
+        truncate(`${text}\n\n↳ แนบไฟล์ลง Discord ไม่สำเร็จ — กดหัวข้อเพื่อเปิดดูบน X`, 3800)
+      );
+      const fallbackPayload = { ...messagePayload };
+      delete fallbackPayload.files;
+      await channel.send(fallbackPayload);
+    } else {
+      throw sendErr;
+    }
+  }
 }
 
 // ================= ดึงแชทจาก X Chat API (/2/chat/...) =================
 
+function applyChatRateLimitCooldown(rateLimit, contextLabel = "conversations") {
+  consecutiveRateLimits += 1;
+
+  let waitMs;
+  if (rateLimit && rateLimit.waitMs && rateLimit.waitMs > 0) {
+    waitMs = Math.min(Math.max(rateLimit.waitMs, 30_000), MAX_SINGLE_COOLDOWN_SLEEP_MS);
+  } else {
+    const stepIdx = Math.min(
+      consecutiveRateLimits - 1,
+      RATE_LIMIT_FALLBACK_STEPS_MS.length - 1
+    );
+    waitMs = RATE_LIMIT_FALLBACK_STEPS_MS[stepIdx];
+  }
+
+  chatPollCooldownUntil = Math.max(chatPollCooldownUntil, Date.now() + waitMs);
+  const resumeStr = formatBangkokTime(chatPollCooldownUntil);
+  const waitSec = Math.ceil((chatPollCooldownUntil - Date.now()) / 1000);
+  lastRateLimitReason = (rateLimit && rateLimit.detail) || "Too Many Requests";
+  lastPollStatus = `Rate Limit (429) — พักถึง ${resumeStr}`;
+
+  const resetNote =
+    rateLimit && rateLimit.resetAtMs && rateLimit.resetAtMs > chatPollCooldownUntil + 5000
+      ? ` (X รีเซ็ตจริง ${new Date(rateLimit.resetAtMs).toLocaleString("th-TH", { timeZone: "Asia/Bangkok" })})`
+      : "";
+  const detailNote = lastRateLimitReason ? ` | ${lastRateLimitReason}` : "";
+
+  console.warn(
+    `[UTWO-DM] โดน X Chat API Rate Limit (429) [${contextLabel}] — พักการดึงแชทถึง ${resumeStr} (อีก ${waitSec} วิ)${resetNote}${detailNote}`
+  );
+}
+
+function scheduleNextPoll(delayOverrideMs = null) {
+  if (isShuttingDown || !activeGuild) return;
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+
+  const now = Date.now();
+  const cooldownRemainMs = Math.max(0, chatPollCooldownUntil - now);
+  const baseMs =
+    delayOverrideMs !== null ? delayOverrideMs : getEffectivePollIntervalSec() * 1000;
+  const delayMs = Math.max(baseMs, cooldownRemainMs, 1000);
+
+  pollTimer = setTimeout(() => {
+    pollTimer = null;
+    pollXChat(activeGuild);
+  }, delayMs);
+}
+
 async function pollXChat(guild) {
-  if (isPolling) return;
+  if (isShuttingDown || isPolling || !guild) return;
+
+  if (Date.now() < chatPollCooldownUntil) {
+    scheduleNextPoll();
+    return;
+  }
+
   isPolling = true;
+  if (instantSyncTimer) {
+    clearTimeout(instantSyncTimer);
+    instantSyncTimer = null;
+  }
 
   try {
-    const { rateLimited, conversations, includes } =
+    const { rateLimited, rateLimit, conversations, includes } =
       await xApi.getChatConversations(CONFIG.maxConversations);
     lastPollAt = new Date();
 
     if (rateLimited) {
-      lastPollStatus = "Rate Limit (429)";
-      console.warn("[UTWO-DM] โดน X Chat API Rate Limit (429) — รอรอบถัดไป");
+      applyChatRateLimitCooldown(rateLimit, "conversations");
       return;
+    }
+
+    consecutiveRateLimits = 0;
+    lastRateLimitReason = "";
+
+    // ถ้าโควต้า X API เหลือ <= 1 ครั้ง ให้พักรอถึงเวลารีเซ็ตล่วงหน้า จะได้ไม่ชน 429
+    if (
+      rateLimit &&
+      rateLimit.remaining !== null &&
+      rateLimit.remaining <= 1 &&
+      rateLimit.resetAtMs &&
+      rateLimit.resetAtMs > Date.now()
+    ) {
+      const proactiveUntil = Math.min(
+        rateLimit.resetAtMs + 3000,
+        Date.now() + MAX_SINGLE_COOLDOWN_SLEEP_MS
+      );
+      if (proactiveUntil > chatPollCooldownUntil) {
+        chatPollCooldownUntil = proactiveUntil;
+        console.log(
+          `[UTWO-DM] โควต้า X Chat API ใกล้หมด (เหลือ ${rateLimit.remaining}/${rateLimit.limit || "?"}) — ชะลอรอบถัดไปถึง ${formatBangkokTime(proactiveUntil)}`
+        );
+      }
     }
 
     const includesUsers = Array.isArray(includes && includes.users) ? includes.users : [];
@@ -619,15 +767,43 @@ async function pollXChat(guild) {
 
       // กรณีปลดล็อก X Chat ด้วย PIN แล้ว → ดึงและถอดรหัสข้อความทั้งหมดในห้องนั้น
       if (xChat && xChat.isReady()) {
-        const { rateLimited: evLimited, messages } =
-          await xChat.fetchAndDecryptConversation(conv.id, 25);
+        const prevMarker = store.getConvNewestEvent(conv.id);
+        const prevBig = prevMarker && /^\d+$/.test(prevMarker) ? BigInt(prevMarker) : null;
+
+        // ดาวน์โหลดและถอดรหัสไฟล์แนบเฉพาะข้อความใหม่ที่ยังไม่เคยส่งเข้า Discord เท่านั้น
+        const shouldDownloadMedia = ({ id, sequenceId, senderId }) => {
+          if (store.hasProcessed(id) || (sequenceId && store.hasProcessed(sequenceId))) {
+            return false;
+          }
+          if (
+            !CONFIG.showSelfRepliesFromX &&
+            myXUserId &&
+            senderId &&
+            String(senderId) === myXUserId
+          ) {
+            return false;
+          }
+          if (prevBig !== null) {
+            const candidate = /^\d+$/.test(sequenceId)
+              ? sequenceId
+              : /^\d+$/.test(id)
+                ? id
+                : null;
+            if (candidate && BigInt(candidate) <= prevBig) {
+              return false;
+            }
+          }
+          return true;
+        };
+
+        const { rateLimited: evLimited, rateLimit: evRateLimit, messages } =
+          await xChat.fetchAndDecryptConversation(conv.id, 25, { shouldDownloadMedia });
 
         if (evLimited) {
-          console.warn("[UTWO-DM] โดน Rate Limit ตอนดึง events ของห้อง", conv.id);
-          continue;
+          applyChatRateLimitCooldown(evRateLimit, `events:${conv.id}`);
+          break;
         }
 
-        const prevMarker = store.getConvNewestEvent(conv.id);
         let unseen = messages.filter(
           (m) => !store.hasProcessed(m.id) && !store.hasProcessed(m.sequenceId)
         );
@@ -639,8 +815,7 @@ async function pollXChat(guild) {
           );
           if (markerIdx >= 0) {
             unseen = unseen.slice(markerIdx + 1);
-          } else if (/^\d+$/.test(prevMarker)) {
-            const prevBig = BigInt(prevMarker);
+          } else if (prevBig !== null) {
             unseen = unseen.filter((m) => {
               const candidate = /^\d+$/.test(m.sequenceId)
                 ? m.sequenceId
@@ -657,16 +832,15 @@ async function pollXChat(guild) {
 
         for (const msg of toSend) {
           await dispatchIncomingMessage(guild, { conv, msg, includesUsers });
-          store.markProcessed(msg.id);
-          if (msg.sequenceId) store.markProcessed(msg.sequenceId);
         }
 
-        // บันทึกข้อความทั้งหมดที่เห็นในรอบนี้กันส่งซ้ำ
+        // บันทึกข้อความทั้งหมด + newest_event_id ในครั้งเดียว (ลดการเขียนดิสก์ซ้ำซ้อน)
+        const allIds = [];
         for (const msg of messages) {
-          store.markProcessed(msg.id);
-          if (msg.sequenceId) store.markProcessed(msg.sequenceId);
+          if (msg.id) allIds.push(msg.id);
+          if (msg.sequenceId) allIds.push(msg.sequenceId);
         }
-        store.setConvNewestEvent(conv.id, latestMarker);
+        store.markProcessedBatchAndNewest(conv.id, latestMarker, allIds);
       } else {
         // กรณียังไม่ได้ใส่ X_CHAT_PIN → แจ้งเตือนว่ามีข้อความใหม่พร้อมลิงก์เปิดแชทบน X
         const fallbackMsg = {
@@ -686,22 +860,52 @@ async function pollXChat(guild) {
     console.error("[UTWO-DM] เกิดข้อผิดพลาดตอนเช็ก X Chat:", err.message);
   } finally {
     isPolling = false;
-    if (pendingInstantPoll && activeGuild) {
-      pendingInstantPoll = false;
-      setTimeout(() => pollXChat(activeGuild), 300);
+    lastPollFinishedAt = Date.now();
+
+    if (!isShuttingDown && activeGuild) {
+      if ((pendingInstantPoll || pendingSyncAfterCooldown) && Date.now() >= chatPollCooldownUntil) {
+        pendingInstantPoll = false;
+        pendingSyncAfterCooldown = false;
+        scheduleNextPoll(INSTANT_SYNC_DEBOUNCE_MS);
+      } else {
+        scheduleNextPoll();
+      }
     }
   }
 }
 
-/** สั่งดึงแชททันทีเมื่อ X Webhook ยิงเข้ามา (1-2 วินาที) */
+/** สั่งดึงแชททันทีแบบรวมชุด (Debounce) เมื่อ Stream/Webhook ยิงเข้ามา เพื่อกันชน Rate Limit */
 function triggerInstantSync(reason = "webhook") {
-  if (!activeGuild) return;
-  console.log(`[UTWO-DM] รับสัญญาณเรียลไทม์ (${reason}) — กำลังดึงแชททันที`);
+  if (!activeGuild || isShuttingDown) return;
+
+  const now = Date.now();
+  if (now < chatPollCooldownUntil) {
+    pendingSyncAfterCooldown = true;
+    scheduleNextPoll();
+    return;
+  }
+
   if (isPolling) {
     pendingInstantPoll = true;
     return;
   }
-  pollXChat(activeGuild);
+
+  const gapRemainMs = Math.max(0, MIN_INSTANT_SYNC_GAP_MS - (now - lastPollFinishedAt));
+  const waitMs = Math.max(INSTANT_SYNC_DEBOUNCE_MS, gapRemainMs);
+
+  const alreadyQueued = Boolean(instantSyncTimer);
+  if (instantSyncTimer) clearTimeout(instantSyncTimer);
+
+  if (!alreadyQueued) {
+    console.log(
+      `[UTWO-DM] รับสัญญาณเรียลไทม์ (${reason}) — กำลังดึงแชทใน ${(waitMs / 1000).toFixed(1)} วินาที`
+    );
+  }
+
+  instantSyncTimer = setTimeout(() => {
+    instantSyncTimer = null;
+    pollXChat(activeGuild);
+  }, waitMs);
 }
 
 // ================= X Webhook HTTP Server (/x-webhook) =================
@@ -734,6 +938,15 @@ function startWebhookServer() {
           bot: "UTWO-DM",
           webhook: "/x-webhook",
           oauth: "/oauth/start",
+          streamConnected,
+          streamReconnectCount,
+          effectivePollSec: getEffectivePollIntervalSec(),
+          rateLimitedUntil:
+            Date.now() < chatPollCooldownUntil
+              ? new Date(chatPollCooldownUntil).toISOString()
+              : null,
+          lastPollStatus,
+          lastPollAt,
           lastWebhookAt,
         })
       );
@@ -760,10 +973,18 @@ function startWebhookServer() {
         .update(codeVerifier)
         .digest("base64url");
 
+      // ล้าง OAuth state ที่หมดอายุเกิน 10 นาที กันหน่วยความจำสะสม
+      const now = Date.now();
+      for (const [k, v] of pendingOAuthStates.entries()) {
+        if (!v || now - v.createdAt > 10 * 60 * 1000) {
+          pendingOAuthStates.delete(k);
+        }
+      }
+
       pendingOAuthStates.set(state, {
         codeVerifier,
         redirectUri,
-        createdAt: Date.now(),
+        createdAt: now,
       });
 
       const params = new URLSearchParams({
@@ -826,6 +1047,7 @@ function startWebhookServer() {
             method: "POST",
             headers,
             body: body.toString(),
+            signal: AbortSignal.timeout(25_000),
           });
           const tokenText = await tokenRes.text();
           let tokenData = null;
@@ -841,10 +1063,12 @@ function startWebhookServer() {
             return;
           }
 
-          store.setOAuth2Tokens({
+          const newTokens = {
             accessToken: tokenData.access_token,
             refreshToken: tokenData.refresh_token || "",
-          });
+          };
+          store.setOAuth2Tokens(newTokens);
+          xApi.setOAuth2Tokens(newTokens);
           console.log("[UTWO-DM] ยืนยันสิทธิ์ OAuth 2.0 (dm.read) สำเร็จแล้ว!");
 
           res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -898,8 +1122,8 @@ function startWebhookServer() {
           req.headers["x-twitter-webhooks-signature"] ||
           req.headers["x-x-webhooks-signature"];
 
-        if (sig && !verifyXWebhookSignature(rawBody, sig)) {
-          console.warn("[UTWO-DM] ปฏิเสธ Webhook ที่ลายเซ็นไม่ถูกต้อง");
+        if (CONFIG.xConsumerSecret && (!sig || !verifyXWebhookSignature(rawBody, sig))) {
+          console.warn("[UTWO-DM] ปฏิเสธ Webhook ที่ไม่มีลายเซ็นหรือลายเซ็นไม่ถูกต้อง");
           res.writeHead(401, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "Invalid signature" }));
           return;
@@ -910,19 +1134,18 @@ function startWebhookServer() {
         res.end(JSON.stringify({ ok: true }));
 
         lastWebhookAt = new Date();
-        let eventType = "x_event";
+        let parsed = null;
         try {
-          const parsed = JSON.parse(rawBody.toString("utf8") || "{}");
-          eventType =
-            parsed.event_type ||
-            parsed.type ||
-            Object.keys(parsed).slice(0, 3).join(",") ||
-            "x_event";
+          parsed = JSON.parse(rawBody.toString("utf8") || "{}");
         } catch {
-          // ignore
+          parsed = null;
         }
 
-        triggerInstantSync(`webhook:${eventType}`);
+        if (parsed && typeof parsed === "object") {
+          void handleRealtimeSignal("webhook", parsed);
+        } else {
+          triggerInstantSync("webhook:x_event");
+        }
       });
       return;
     }
@@ -944,101 +1167,550 @@ function startWebhookServer() {
   return server;
 }
 
-// ================= X Real-time Activity Stream (/2/activity/stream) =================
+// ================= ประมวลผลสัญญาณเรียลไทม์ (Stream / Webhook) แบบประหยัดโควต้าสูงสุด =================
 
-async function startActivityStream() {
-  if (!CONFIG.xBearerToken) {
+function extractRealtimePayload(raw) {
+  if (!raw || typeof raw !== "object") return null;
+
+  // กรองเฟรมสถานะภายในของ XDK EventDrivenStream เช่น { message: "Stream connected" }
+  if (
+    raw.message === "Stream connected" &&
+    !raw.data &&
+    !raw.payload &&
+    !raw.event_type &&
+    !raw.eventType
+  ) {
+    return { ignore: true };
+  }
+
+  // เฟรมแจ้งเตือน error/disconnect จาก X Server
+  if (Array.isArray(raw.errors) && raw.errors.length > 0) {
+    return { errors: raw.errors };
+  }
+
+  const data = raw.data && typeof raw.data === "object" ? raw.data : raw;
+  const payload =
+    (data.payload && typeof data.payload === "object" && data.payload) ||
+    (raw.payload && typeof raw.payload === "object" && raw.payload) ||
+    data;
+
+  const eventType = String(
+    data.event_type ||
+      data.eventType ||
+      raw.event_type ||
+      raw.eventType ||
+      data.type ||
+      raw.type ||
+      "chat.received"
+  );
+
+  const rawConvId =
+    payload.conversation_id ||
+    payload.conversationId ||
+    data.conversation_id ||
+    data.conversationId ||
+    raw.conversation_id ||
+    raw.conversationId ||
+    "";
+  const conversationId = rawConvId ? String(rawConvId).replaceAll(":", "-") : "";
+
+  const encodedEvents = [];
+  const pushIfEncoded = (val) => {
+    if (!val) return;
+    if (typeof val === "string" && val.trim()) {
+      encodedEvents.push(val.trim());
+    } else if (typeof val === "object") {
+      const b64 = val.encoded_event || val.encodedEvent || val.event_b64 || val.eventB64;
+      if (b64) encodedEvents.push(String(b64));
+    }
+  };
+
+  const keyEvents = [];
+  const pushKeyEvent = (val) => {
+    if (!val) return;
+    if (Array.isArray(val)) {
+      for (const item of val) pushKeyEvent(item);
+    } else if (typeof val === "string" && val.trim()) {
+      keyEvents.push(val.trim());
+    } else if (typeof val === "object") {
+      const b64 = val.encoded_event || val.encodedEvent || val.event_b64 || val.eventB64;
+      if (b64) keyEvents.push(String(b64));
+    }
+  };
+
+  pushKeyEvent(
+    payload.conversation_key_change_event ||
+      payload.conversationKeyChangeEvent ||
+      payload.conversation_key_events ||
+      payload.conversationKeyEvents
+  );
+  pushIfEncoded(payload.encoded_event || payload.encodedEvent || payload.event_b64 || payload.eventB64);
+  if (Array.isArray(payload.events)) {
+    for (const ev of payload.events) pushIfEncoded(ev);
+  }
+  if (encodedEvents.length === 0) {
+    pushIfEncoded(data.encoded_event || data.encodedEvent || raw.encoded_event || raw.encodedEvent);
+  }
+
+  return {
+    ignore: false,
+    errors: null,
+    eventType,
+    conversationId,
+    keyEvents,
+    encodedEvents,
+  };
+}
+
+function pickHigherNumericMarker(currentMarker, candidateIds) {
+  let best = currentMarker && /^\d+$/.test(String(currentMarker)) ? BigInt(currentMarker) : null;
+  for (const id of candidateIds) {
+    if (id && /^\d+$/.test(String(id))) {
+      const val = BigInt(id);
+      if (best === null || val > best) best = val;
+    }
+  }
+  return best !== null ? best.toString() : null;
+}
+
+async function syncSingleConversation(guild, conversationId) {
+  if (isShuttingDown || !guild || !conversationId || !xChat || !xChat.isReady()) return;
+
+  const convId = String(conversationId).replaceAll(":", "-");
+  if (Date.now() < chatPollCooldownUntil) {
+    pendingSyncAfterCooldown = true;
+    scheduleNextPoll();
+    return;
+  }
+  if (singleConvInFlight.has(convId)) return;
+  singleConvInFlight.add(convId);
+
+  try {
+    const prevMarker = store.getConvNewestEvent(convId);
+    const prevBig = prevMarker && /^\d+$/.test(prevMarker) ? BigInt(prevMarker) : null;
+
+    const shouldDownloadMedia = ({ id, sequenceId, senderId }) => {
+      if (store.hasProcessed(id) || (sequenceId && store.hasProcessed(sequenceId))) {
+        return false;
+      }
+      if (
+        !CONFIG.showSelfRepliesFromX &&
+        myXUserId &&
+        senderId &&
+        String(senderId) === myXUserId
+      ) {
+        return false;
+      }
+      if (prevBig !== null) {
+        const candidate = /^\d+$/.test(sequenceId)
+          ? sequenceId
+          : /^\d+$/.test(id)
+            ? id
+            : null;
+        if (candidate && BigInt(candidate) <= prevBig) return false;
+      }
+      return true;
+    };
+
+    const { rateLimited, rateLimit, messages } = await xChat.fetchAndDecryptConversation(
+      convId,
+      20,
+      { shouldDownloadMedia }
+    );
+
+    if (rateLimited) {
+      applyChatRateLimitCooldown(rateLimit, `events:${convId}`);
+      scheduleNextPoll();
+      return;
+    }
+
+    let unseen = messages.filter(
+      (m) => !store.hasProcessed(m.id) && !store.hasProcessed(m.sequenceId)
+    );
+    if (prevMarker) {
+      const markerIdx = unseen.findIndex(
+        (m) => m.id === prevMarker || m.sequenceId === prevMarker
+      );
+      if (markerIdx >= 0) {
+        unseen = unseen.slice(markerIdx + 1);
+      } else if (prevBig !== null) {
+        unseen = unseen.filter((m) => {
+          const candidate = /^\d+$/.test(m.sequenceId)
+            ? m.sequenceId
+            : /^\d+$/.test(m.id)
+              ? m.id
+              : null;
+          return candidate ? BigInt(candidate) > prevBig : true;
+        });
+      }
+    }
+
+    const toSend = !prevMarker && unseen.length > 2 ? unseen.slice(-2) : unseen;
+    for (const msg of toSend) {
+      await dispatchIncomingMessage(guild, { conv: { id: convId }, msg });
+    }
+
+    const allIds = [];
+    const seqCandidates = [];
+    for (const msg of messages) {
+      if (msg.id) allIds.push(msg.id);
+      if (msg.sequenceId) {
+        allIds.push(msg.sequenceId);
+        seqCandidates.push(msg.sequenceId);
+      }
+    }
+    const nextMarker = pickHigherNumericMarker(prevMarker, seqCandidates);
+    if (nextMarker) {
+      store.markProcessedBatchAndNewest(convId, nextMarker, allIds);
+    } else if (allIds.length > 0) {
+      store.markManyProcessed(allIds);
+    }
+  } catch (err) {
+    console.error(`[UTWO-DM] ดึงแชทเฉพาะห้อง (${convId}) ไม่สำเร็จ:`, err.message);
+  } finally {
+    singleConvInFlight.delete(convId);
+  }
+}
+
+function scheduleSingleConversationSync(conversationId, reason = "stream") {
+  if (!activeGuild || isShuttingDown || !conversationId) return;
+  const convId = String(conversationId).replaceAll(":", "-");
+
+  if (Date.now() < chatPollCooldownUntil) {
+    pendingSyncAfterCooldown = true;
+    scheduleNextPoll();
+    return;
+  }
+
+  const existing = singleConvTimers.get(convId);
+  if (existing) clearTimeout(existing);
+  else {
     console.log(
-      "[UTWO-DM] ยังไม่ได้ตั้ง X_BEARER_TOKEN — ใช้ระบบ Polling/Webhook ปกติ (ใส่ X_BEARER_TOKEN เพื่อเปิดรับแชทแบบเรียลไทม์ 1 วินาที)"
+      `[UTWO-DM] รับสัญญาณเรียลไทม์ (${reason}) ห้อง ${convId} — ดึงเฉพาะห้องนี้ (ข้าม /conversations)`
+    );
+  }
+
+  const timer = setTimeout(() => {
+    singleConvTimers.delete(convId);
+    void syncSingleConversation(activeGuild, convId);
+  }, 1_500);
+  singleConvTimers.set(convId, timer);
+}
+
+async function handleRealtimeSignal(source, parsedObj) {
+  if (!activeGuild || isShuttingDown) return;
+
+  const info = extractRealtimePayload(parsedObj);
+  if (!info || info.ignore) return;
+
+  if (info.errors) {
+    const firstErr = info.errors[0] || {};
+    console.warn(
+      `[UTWO-DM] X Activity Stream แจ้งเตือนจากเซิร์ฟเวอร์: ${firstErr.title || firstErr.detail || JSON.stringify(firstErr).slice(0, 200)}`
     );
     return;
   }
 
-  let backoffMs = 5000;
+  const label = `${source}:${info.eventType}`;
 
-  const connect = async () => {
-    streamAbortController = new AbortController();
-    let keepAliveTimer = null;
+  // ถ้าระบบยังไม่เคย init baseline ให้ปล่อย poll แรกทำงานตามปกติ
+  if (!store.isInitialized()) {
+    triggerInstantSync(label);
+    return;
+  }
 
-    const resetKeepAlive = () => {
-      if (keepAliveTimer) clearTimeout(keepAliveTimer);
-      keepAliveTimer = setTimeout(() => {
-        console.warn("[UTWO-DM] Activity Stream เงียบเกิน 45 วินาที — กำลังเชื่อมต่อใหม่");
-        streamAbortController.abort();
-      }, 45 * 1000);
-    };
-
+  // Fast Path 1: ถ้า Stream/Webhook ส่ง encoded_event มาด้วย → ถอดรหัสตรงๆ ในเครื่อง (ใช้ 0 REST API calls!)
+  if (info.encodedEvents.length > 0 && xChat && xChat.isReady()) {
     try {
-      const res = await fetch("https://api.x.com/2/activity/stream", {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${CONFIG.xBearerToken}`,
-        },
-        signal: streamAbortController.signal,
-      });
+      const batch = [...info.keyEvents, ...info.encodedEvents];
+      const { messages, errorCount } = await xChat.decryptRawEventBatch(
+        info.conversationId,
+        batch,
+        {
+          shouldDownloadMedia: ({ id, sequenceId, senderId }) => {
+            if (store.hasProcessed(id) || (sequenceId && store.hasProcessed(sequenceId))) {
+              return false;
+            }
+            if (
+              !CONFIG.showSelfRepliesFromX &&
+              myXUserId &&
+              senderId &&
+              String(senderId) === myXUserId
+            ) {
+              return false;
+            }
+            return true;
+          },
+        }
+      );
 
-      if (!res.ok || !res.body) {
-        const errText = await res.text().catch(() => "");
-        console.error(
-          `[UTWO-DM] เชื่อมต่อ X Activity Stream ไม่สำเร็จ (${res.status}): ${errText.slice(0, 300)}`
+      if (messages.length > 0) {
+        const unseen = messages.filter(
+          (m) => !store.hasProcessed(m.id) && !store.hasProcessed(m.sequenceId)
         );
-        streamConnected = false;
-        setTimeout(connect, backoffMs);
-        backoffMs = Math.min(backoffMs * 2, 60000);
+        for (const msg of unseen) {
+          const targetConvId = msg.conversationId || info.conversationId;
+          if (!targetConvId) continue;
+          await dispatchIncomingMessage(activeGuild, {
+            conv: { id: targetConvId },
+            msg,
+          });
+        }
+
+        // บันทึก processedIds และอัปเดต convNewestEvent เพื่อไม่ให้ Fallback Poll ไปดึงซ้ำ
+        const byConv = new Map();
+        for (const msg of messages) {
+          const cid = msg.conversationId || info.conversationId;
+          if (!cid) continue;
+          if (!byConv.has(cid)) byConv.set(cid, { ids: [], seqs: [] });
+          const entry = byConv.get(cid);
+          if (msg.id) entry.ids.push(msg.id);
+          if (msg.sequenceId) {
+            entry.ids.push(msg.sequenceId);
+            entry.seqs.push(msg.sequenceId);
+          }
+        }
+        for (const [cid, entry] of byConv.entries()) {
+          const nextMarker = pickHigherNumericMarker(store.getConvNewestEvent(cid), entry.seqs);
+          if (nextMarker) {
+            store.markProcessedBatchAndNewest(cid, nextMarker, entry.ids);
+          } else if (entry.ids.length > 0) {
+            store.markManyProcessed(entry.ids);
+          }
+        }
+
+        if (unseen.length > 0) {
+          console.log(
+            `[UTWO-DM] ถอดรหัสข้อความจาก ${label} ตรงๆ สำเร็จ (${unseen.length} ข้อความ · ใช้ 0 REST API calls)`
+          );
+        }
         return;
       }
 
-      streamConnected = true;
-      backoffMs = 5000;
-      console.log("[UTWO-DM] เชื่อมต่อ X Real-time Activity Stream สำเร็จ! (เด้งทันที ~1-2 วินาที)");
-      resetKeepAlive();
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let buffer = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        resetKeepAlive();
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split(/\r?\n/);
-        buffer = lines.pop() || "";
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed) continue; // keep-alive heartbeat
-
-          let eventType = "stream_event";
-          try {
-            const obj = JSON.parse(trimmed);
-            eventType =
-              obj.event_type ||
-              (obj.data && obj.data.event_type) ||
-              obj.type ||
-              "chat.received";
-          } catch {
-            // ignore non-JSON chunk
-          }
-          lastWebhookAt = new Date();
-          triggerInstantSync(`stream:${eventType}`);
-        }
-      }
+      // ถ้าถอดรหัสผ่านสะอาด (errorCount === 0) แต่ไม่มีข้อความ (เช่น read receipt / key change) ไม่ต้องยิง REST API
+      if (errorCount === 0) return;
     } catch (err) {
-      if (err && err.name !== "AbortError") {
-        console.warn("[UTWO-DM] X Activity Stream หลุดการเชื่อมต่อ:", err.message);
-      }
-    } finally {
-      if (keepAliveTimer) clearTimeout(keepAliveTimer);
-      streamConnected = false;
+      console.warn(
+        `[UTWO-DM] ถอดรหัสตรงจาก ${label} ไม่สำเร็จ (${err.message}) — สลับไปดึงจากห้องแทน`
+      );
     }
+  }
 
-    setTimeout(connect, backoffMs);
-    backoffMs = Math.min(backoffMs * 2, 60000);
+  // Fast Path 2: รู้ conversation_id → ดึงเฉพาะ /events ของห้องนั้น (ไม่ต้องยิง /2/chat/conversations!)
+  if (info.conversationId && xChat && xChat.isReady()) {
+    scheduleSingleConversationSync(info.conversationId, label);
+    return;
+  }
+
+  // Fallback Path 3: ไม่มี payload หรือยังไม่ปลดล็อก PIN → ใช้ Debounced Poll ตามปกติ
+  triggerInstantSync(label);
+}
+
+// ================= X Real-time Activity Stream (/2/activity/stream ผ่าน @xdevplatform/xdk) =================
+
+function stopActivityStream() {
+  streamStopped = true;
+  if (streamReconnectTimer) {
+    clearTimeout(streamReconnectTimer);
+    streamReconnectTimer = null;
+  }
+  if (activeStream) {
+    try {
+      activeStream.close();
+    } catch {
+      // ignore
+    }
+    activeStream = null;
+  }
+  streamConnected = false;
+}
+
+function startActivityStream() {
+  if (!CONFIG.xBearerToken) {
+    console.log(
+      "[UTWO-DM] ยังไม่ได้ตั้ง X_BEARER_TOKEN — ใช้ระบบ Polling/Webhook ปกติ (ใส่ X_BEARER_TOKEN เพื่อเปิดรับแชทแบบเรียลไทม์)"
+    );
+    return;
+  }
+
+  streamStopped = false;
+  let backoffMs = 5_000;
+
+  const scheduleReconnect = (delayMs, reasonLabel = "") => {
+    if (streamStopped || isShuttingDown) return;
+    if (streamReconnectTimer) clearTimeout(streamReconnectTimer);
+    const jitter = Math.floor(Math.random() * 2000);
+    const finalDelay = Math.max(2000, delayMs + jitter);
+    streamReconnectCount += 1;
+    if (reasonLabel) {
+      console.warn(
+        `[UTWO-DM] X Activity Stream หลุดการเชื่อมต่อ (${reasonLabel}) — เชื่อมใหม่ใน ${Math.ceil(finalDelay / 1000)} วิ`
+      );
+    }
+    streamReconnectTimer = setTimeout(() => {
+      streamReconnectTimer = null;
+      void connect();
+    }, finalDelay);
   };
 
-  connect();
+  const formatStreamErr = (err) => {
+    if (!err) return "unknown error";
+    const base = err.message || String(err);
+    const cause =
+      err.cause && (err.cause.code || err.cause.message)
+        ? ` (${err.cause.code || err.cause.message})`
+        : "";
+    return `${base}${cause}`;
+  };
+
+  const connect = async () => {
+    if (streamStopped || isShuttingDown) return;
+
+    let connectedAt = 0;
+    let closed = false;
+    let currentStream = null;
+    const handshakeAbort = new AbortController();
+    let handshakeTimer = setTimeout(() => {
+      if (!connectedAt) {
+        handshakeAbort.abort(new Error("เชื่อมต่อเกิน 25 วินาที (connect timeout)"));
+      }
+    }, 25_000);
+
+    const clearHandshakeTimer = () => {
+      if (handshakeTimer) {
+        clearTimeout(handshakeTimer);
+        handshakeTimer = null;
+      }
+    };
+
+    const finishConnection = (reasonLabel, customDelayMs = null) => {
+      if (closed) return;
+      closed = true;
+      clearHandshakeTimer();
+
+      if (currentStream) {
+        try {
+          currentStream.close();
+        } catch {
+          // ignore
+        }
+        if (activeStream === currentStream) {
+          activeStream = null;
+        }
+        currentStream = null;
+      }
+
+      const wasConnected = streamConnected;
+      const aliveMs = connectedAt > 0 ? Date.now() - connectedAt : 0;
+      streamConnected = false;
+
+      if (wasConnected) {
+        lastStreamDisconnectedAt = Date.now();
+        // กลับไปใช้รอบ Polling ปกติระหว่างที่ Stream หลุด
+        scheduleNextPoll();
+      }
+
+      if (streamStopped || isShuttingDown) return;
+
+      if (customDelayMs !== null) {
+        scheduleReconnect(customDelayMs, reasonLabel);
+        return;
+      }
+
+      // รีเซ็ต backoff เฉพาะเมื่อเชื่อมต่อเสถียรเกิน 60 วินาทีเท่านั้น กันลูปเด้งรัวๆ
+      if (aliveMs >= 60_000) {
+        backoffMs = 5_000;
+      } else {
+        backoffMs = Math.min(backoffMs * 2, 120_000);
+      }
+
+      scheduleReconnect(backoffMs, reasonLabel);
+    };
+
+    try {
+      const stream = await xApi.openActivityStream({
+        autoReconnect: false,
+        idleTimeoutMs: 65_000,
+        signal: handshakeAbort.signal,
+      });
+      clearHandshakeTimer();
+
+      if (streamStopped || isShuttingDown) {
+        stream.close();
+        return;
+      }
+
+      currentStream = stream;
+      activeStream = stream;
+      connectedAt = Date.now();
+      streamConnected = true;
+
+      console.log(
+        `[UTWO-DM] เชื่อมต่อ X Real-time Activity Stream (XDK) สำเร็จ! (เด้งทันที · Fallback Poll ทุก ${CONFIG.streamFallbackPollSec} วิ)`
+      );
+      // ชะลอ Polling ลงเป็น Fallback ทันทีเมื่อ Stream ออนไลน์
+      scheduleNextPoll();
+
+      // ถ้าเคยหลุดไปเกิน 15 วิ ให้ซิงก์เก็บตก 1 รอบ (ถ้าไม่ได้ติด 429)
+      if (lastStreamDisconnectedAt > 0 && Date.now() - lastStreamDisconnectedAt > 15_000) {
+        triggerInstantSync("stream:reconnected");
+      }
+
+      stream.on("data", (eventObj) => {
+        if (closed || streamStopped) return;
+        if (
+          eventObj &&
+          eventObj.message === "Stream connected" &&
+          !eventObj.data &&
+          !eventObj.payload
+        ) {
+          return;
+        }
+        lastWebhookAt = new Date();
+        void handleRealtimeSignal("stream", eventObj);
+      });
+
+      stream.on("error", (payload) => {
+        const err = (payload && payload.error) || payload;
+        finishConnection(formatStreamErr(err));
+      });
+
+      stream.on("close", (payload) => {
+        const reason =
+          (payload && (payload.message || payload.reason)) || "การเชื่อมต่อถูกปิด (close)";
+        finishConnection(reason);
+      });
+
+      // กัน race condition กรณี stream หลุด/ปิดก่อนติด listener เสร็จ
+      if (stream.terminalError) {
+        finishConnection(formatStreamErr(stream.terminalError));
+      } else if (stream.hasEnded || stream.isClosed) {
+        finishConnection("การเชื่อมต่อถูกปิดทันทีหลังเชื่อมต่อ");
+      }
+    } catch (err) {
+      const status = err && typeof err.status === "number" ? err.status : 0;
+      if (status === 429) {
+        const rl = parseRateLimitHeaders(err.headers, err.data || err.message);
+        const waitMs =
+          rl.waitMs && rl.waitMs > 0
+            ? Math.min(Math.max(rl.waitMs, 15_000), 15 * 60 * 1000)
+            : Math.min(backoffMs * 2, 120_000);
+        const detail = rl.detail ? `: ${rl.detail}` : "";
+        console.error(
+          `[UTWO-DM] X Activity Stream โดน Rate Limit (429)${detail} — รอ ${Math.ceil(waitMs / 1000)} วิ`
+        );
+        finishConnection("", waitMs);
+        return;
+      }
+
+      console.error(
+        `[UTWO-DM] เชื่อมต่อ X Activity Stream ไม่สำเร็จ${status ? ` (${status})` : ""}: ${formatStreamErr(err)}`
+      );
+      finishConnection(status ? `HTTP ${status}` : formatStreamErr(err));
+    }
+  };
+
+  void connect();
 }
 
 // ================= รับข้อความจาก Discord ส่งกลับเข้า X Chat =================
@@ -1055,10 +1727,43 @@ client.on(Events.MessageCreate, async (message) => {
       : "ยังไม่ได้เช็ก";
     const cryptoState =
       xChat && xChat.isReady() ? "ปลดล็อก X Chat แล้ว" : "ยังไม่ปลดล็อก (ต้องใส่ X_CHAT_PIN)";
-    const realtimeState = streamConnected ? "Stream เรียลไทม์: ออนไลน์" : "โหมด Polling";
-    await message.reply(
-      `◈ **UTWO-DM**  ┃  ${lastPollStatus}  ·  ${realtimeState}  ·  ${cryptoState}  ·  ล่าสุด: ${lastStr}`
-    );
+    const effectiveSec = getEffectivePollIntervalSec();
+    const realtimeState = streamConnected
+      ? `Stream เรียลไทม์: ออนไลน์ (Fallback ${effectiveSec} วิ · หลุด ${streamReconnectCount} ครั้ง)`
+      : `โหมด Polling (ทุก ${effectiveSec} วิ)`;
+
+    const rlSnap = xApi.getRateLimitSnapshot("conversations");
+    const quotaText =
+      rlSnap && rlSnap.remaining !== null
+        ? `โควต้า X: ${rlSnap.remaining}/${rlSnap.limit || "?"}`
+        : "";
+    const cooldownText =
+      Date.now() < chatPollCooldownUntil
+        ? `พัก 429 ถึง ${formatBangkokTime(chatPollCooldownUntil)}`
+        : "";
+
+    const parts = [
+      lastPollStatus,
+      realtimeState,
+      quotaText,
+      cooldownText,
+      cryptoState,
+      `ล่าสุด: ${lastStr}`,
+    ].filter(Boolean);
+
+    await message.reply(`◈ **UTWO-DM**  ┃  ${parts.join("  ·  ")}`);
+    return;
+  }
+
+  if (rawText === "!sync") {
+    if (Date.now() < chatPollCooldownUntil) {
+      await message.reply(
+        `⏳ **ติดพัก X API Rate Limit (429)** — ระบบจะดึงแชทใหม่อัตโนมัติเวลา **${formatBangkokTime(chatPollCooldownUntil)}**`
+      );
+      return;
+    }
+    triggerInstantSync("manual:!sync");
+    await message.reply("▸ รับคำสั่งแล้ว กำลังดึงแชทล่าสุดจาก X Chat...");
     return;
   }
 
@@ -1111,6 +1816,13 @@ client.on(Events.MessageCreate, async (message) => {
     return;
   }
 
+  if (!xChat || !xChat.isReady()) {
+    await message.reply(
+      "✕ **ส่งไม่สำเร็จ** : ระบบ X Chat ยังไม่พร้อมหรือยังไม่ได้ปลดล็อกด้วย `X_CHAT_PIN`"
+    );
+    return;
+  }
+
   // ดึงไฟล์ GIF / รูปภาพ (ทั้งจาก Discord GIF Picker และไฟล์อัปโหลด)
   const { files, remainingText } = await extractMediaFromDiscordMessage(message);
 
@@ -1128,7 +1840,13 @@ client.on(Events.MessageCreate, async (message) => {
     try {
       sent = await xChat.sendEncryptedReply(convId, remainingText, files);
     } catch (mediaErr) {
-      if (files.length > 0) {
+      const isRateLimitedErr =
+        mediaErr &&
+        (mediaErr.status === 429 ||
+          mediaErr.rateLimited ||
+          /429|rate limit/i.test(String(mediaErr.message || "")));
+
+      if (files.length > 0 && !isRateLimitedErr) {
         console.warn(
           "[UTWO-DM] อัปโหลด GIF/รูปเข้า X Chat ไม่สำเร็จ กำลังส่งเป็นลิงก์แทน:",
           mediaErr.message
@@ -1148,27 +1866,42 @@ client.on(Events.MessageCreate, async (message) => {
       }
     }
 
+    const sentProcessedIds = [];
     if (sent && Array.isArray(sent.messageIds)) {
       for (const mid of sent.messageIds) {
-        if (mid) store.markProcessed(String(mid));
+        if (mid) sentProcessedIds.push(String(mid));
       }
     } else if (sent && sent.messageId) {
-      store.markProcessed(sent.messageId);
+      sentProcessedIds.push(String(sent.messageId));
     }
 
+    let latestReturnedId = null;
     if (sent && Array.isArray(sent.returnedIds) && sent.returnedIds.length > 0) {
       for (const rid of sent.returnedIds) {
-        store.markProcessed(String(rid));
-        store.setConvNewestEvent(convId, String(rid));
+        const s = String(rid);
+        sentProcessedIds.push(s);
+        if (/^\d+$/.test(s)) latestReturnedId = s;
       }
-    } else {
+    } else if (sent && sent.apiRes) {
       const returnedId =
-        sent && sent.apiRes && (sent.apiRes.id || sent.apiRes.dm_event_id || sent.apiRes.event_id);
+        sent.apiRes.encoded_event_id ||
+        sent.apiRes.sequence_id ||
+        sent.apiRes.id ||
+        sent.apiRes.dm_event_id ||
+        sent.apiRes.event_id;
       if (returnedId) {
-        store.markProcessed(String(returnedId));
-        store.setConvNewestEvent(convId, String(returnedId));
+        const s = String(returnedId);
+        sentProcessedIds.push(s);
+        if (/^\d+$/.test(s)) latestReturnedId = s;
       }
     }
+
+    if (latestReturnedId) {
+      store.markProcessedBatchAndNewest(convId, latestReturnedId, sentProcessedIds);
+    } else if (sentProcessedIds.length > 0) {
+      store.markManyProcessed(sentProcessedIds);
+    }
+
     await message.react("\u2714\uFE0F").catch(() => {});
     console.log(
       `[UTWO-DM] ส่งตอบกลับเข้า X Chat (${convId}) โดย ${message.author.tag}${files.length > 0 ? ` (+${files.length} ไฟล์)` : ""}`
@@ -1242,22 +1975,41 @@ client.once(Events.ClientReady, async (readyClient) => {
     console.error("[UTWO-DM] ปลดล็อก X Chat ไม่สำเร็จ:", err.message);
   }
 
-  await pollXChat(guild);
-  pollTimer = setInterval(() => pollXChat(guild), CONFIG.pollIntervalSec * 1000);
-  console.log(
-    `[UTWO-DM] เริ่มดัก X Chat อัตโนมัติทุก ${CONFIG.pollIntervalSec} วินาทีในเซิร์ฟเวอร์ "${guild.name}"`
-  );
-
-  // เชื่อม X Real-time Activity Stream (ถ้ามี X_BEARER_TOKEN)
+  // เชื่อม X Real-time Activity Stream ก่อน (ถ้ามี X_BEARER_TOKEN) และเริ่ม Adaptive Polling
   startActivityStream();
+  await pollXChat(guild);
+  console.log(
+    `[UTWO-DM] เริ่มดัก X Chat อัตโนมัติในเซิร์ฟเวอร์ "${guild.name}" (Polling ปกติ ${CONFIG.pollIntervalSec} วิ · เมื่อ Stream ออนไลน์ ${CONFIG.streamFallbackPollSec} วิ)`
+  );
 });
 
-process.on("SIGINT", () => {
-  if (pollTimer) clearInterval(pollTimer);
-  if (streamAbortController) streamAbortController.abort();
-  if (webhookServer) webhookServer.close();
+function gracefulShutdown(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`[UTWO-DM] ได้รับสัญญาณ ${signal} — กำลังปิดระบบอย่างปลอดภัย...`);
+  if (pollTimer) clearTimeout(pollTimer);
+  if (instantSyncTimer) clearTimeout(instantSyncTimer);
+  for (const t of singleConvTimers.values()) clearTimeout(t);
+  singleConvTimers.clear();
+  stopActivityStream();
+  if (webhookServer) {
+    try {
+      webhookServer.close();
+    } catch {
+      // ignore
+    }
+  }
   client.destroy();
   process.exit(0);
+}
+
+process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+process.on("unhandledRejection", (reason) => {
+  console.error("[UTWO-DM] Unhandled Promise Rejection:", reason);
+});
+process.on("uncaughtException", (err) => {
+  console.error("[UTWO-DM] Uncaught Exception:", err);
 });
 
 client.login(CONFIG.discordToken);

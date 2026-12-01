@@ -142,10 +142,18 @@ class XChatEngine {
     this.myUserId = myUserId;
     this.pin = String(pin || "").trim();
     this.chat = null;
+    this.sdk = null;
     this.unlocked = false;
     this.signingKeyVersion = null;
     this.publicKeyCache = new Map(); // userId -> { records, expiresAt }
     this.xdkConvIdMap = new Map(); // apiConvId -> xdk canonical conversationId
+  }
+
+  async getSdk() {
+    if (!this.sdk) {
+      this.sdk = await import("@xdevplatform/chat-xdk");
+    }
+    return this.sdk;
   }
 
   isReady() {
@@ -199,7 +207,7 @@ class XChatEngine {
       typeof rawJuicebox === "string" ? rawJuicebox : JSON.stringify(rawJuicebox);
     const tokenLookup = buildTokenLookup(activeRecord, raw);
 
-    const { createChat } = await import("@xdevplatform/chat-xdk");
+    const { createChat } = await this.getSdk();
 
     const getAuthToken = async (realmIdHex) => {
       const normalized = normalizeHex(realmIdHex);
@@ -234,7 +242,8 @@ class XChatEngine {
           continue;
         }
         try {
-          const { records: recs } = await this.xApi.getUserPublicKeys(uid, false);
+          const { rateLimited, records: recs } = await this.xApi.getUserPublicKeys(uid, false);
+          if (rateLimited) continue;
           this.publicKeyCache.set(uid, {
             records: recs || [],
             expiresAt: now + 10 * 60 * 1000,
@@ -270,31 +279,28 @@ class XChatEngine {
     return true;
   }
 
-  /** ดึงและถอดรหัสข้อความในห้องแชท */
-  async fetchAndDecryptConversation(conversationId, maxResults = 25) {
-    const { rateLimited, events, keyEvents } =
-      await this.xApi.getChatConversationEvents(conversationId, maxResults);
-    if (rateLimited) return { rateLimited: true, messages: [] };
-
+  /** ถอดรหัสชุด encoded_event โดยตรง (ใช้ได้ทั้งจาก REST API และจาก Real-time Stream/Webhook โดยไม่ต้องยิง API เพิ่ม) */
+  async decryptRawEventBatch(
+    fallbackConversationId,
+    rawEvents = [],
+    { skipMedia = false, shouldDownloadMedia = null } = {}
+  ) {
     if (!this.isReady()) {
-      return { rateLimited: false, messages: [], rawEvents: events };
+      return { messages: [], errorCount: 0 };
     }
 
     const batch = [];
-    for (const ke of keyEvents) {
-      const b64 = extractEventB64(ke);
+    for (const item of rawEvents || []) {
+      const b64 = extractEventB64(item);
       if (b64) batch.push(b64);
     }
-    // ใส่ event เรียงจากเก่าไปใหม่เพื่อให้ keyChange ถูกประมวลผลก่อนข้อความ
-    const orderedEvents = [...events].reverse();
-    for (const ev of orderedEvents) {
-      const b64 = extractEventB64(ev);
-      if (b64) batch.push(b64);
+    if (batch.length === 0) {
+      return { messages: [], errorCount: 0 };
     }
 
-    if (batch.length === 0) {
-      return { rateLimited: false, messages: [] };
-    }
+    const normalizedFallbackConvId = fallbackConversationId
+      ? String(fallbackConversationId).replaceAll(":", "-")
+      : "";
 
     const result = await this.chat.decryptEventsAsync({ events: batch });
 
@@ -302,17 +308,50 @@ class XChatEngine {
     if (result.conversationKeys && result.conversationKeys.latestVersions) {
       const canonicalIds = Object.keys(result.conversationKeys.latestVersions);
       if (canonicalIds.length === 1) {
-        this.xdkConvIdMap.set(conversationId, canonicalIds[0]);
+        const canonical = canonicalIds[0];
+        const keyConv = normalizedFallbackConvId || String(canonical).replaceAll(":", "-");
+        this.xdkConvIdMap.set(keyConv, canonical);
       }
     }
+
+    let detectMimeTypeFn = null;
+    if (!skipMedia) {
+      try {
+        const sdk = await this.getSdk();
+        if (typeof sdk.detectMimeType === "function") {
+          detectMimeTypeFn = sdk.detectMimeType;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const pickExtFromMime = (mime) => {
+      const m = String(mime || "").toLowerCase();
+      if (m.includes("gif")) return "gif";
+      if (m.includes("png")) return "png";
+      if (m.includes("webp")) return "webp";
+      if (m.includes("jpeg") || m.includes("jpg")) return "jpg";
+      if (m.includes("mp4")) return "mp4";
+      if (m.includes("webm")) return "webm";
+      if (m.includes("mpeg") || m.includes("mp3")) return "mp3";
+      if (m.includes("wav")) return "wav";
+      if (m.includes("ogg")) return "ogg";
+      if (m.includes("aac") || m.includes("m4a")) return "m4a";
+      if (m.includes("pdf")) return "pdf";
+      return "";
+    };
 
     const messages = [];
     for (const item of result.events || []) {
       const ev = item && item.event;
       if (!ev || ev.type !== "message") continue;
 
-      if (ev.conversationId && !this.xdkConvIdMap.has(conversationId)) {
-        this.xdkConvIdMap.set(conversationId, ev.conversationId);
+      const msgConvId =
+        normalizedFallbackConvId ||
+        (ev.conversationId ? String(ev.conversationId).replaceAll(":", "-") : "");
+      if (ev.conversationId && msgConvId && !this.xdkConvIdMap.has(msgConvId)) {
+        this.xdkConvIdMap.set(msgConvId, ev.conversationId);
       }
 
       const content = ev.content || {};
@@ -332,7 +371,7 @@ class XChatEngine {
         messages.push({
           id: eventId,
           sequenceId: ev.sequenceId ? String(ev.sequenceId) : eventId,
-          conversationId,
+          conversationId: msgConvId,
           senderId: ev.senderId ? String(ev.senderId) : "",
           kind: "reaction",
           emoji,
@@ -361,42 +400,26 @@ class XChatEngine {
       const eventId = String(ev.id || ev.sequenceId || "");
       if (!eventId) continue;
 
-      // ดาวน์โหลดและถอดรหัสรูป/GIF/เสียง/ไฟล์ที่ลูกค้าส่งมา (รองรับทั้ง flat, nested .media และ mediaHashes)
+      const sequenceId = ev.sequenceId ? String(ev.sequenceId) : eventId;
+      const senderId = ev.senderId ? String(ev.senderId) : "";
+      const allowMediaDownload =
+        !skipMedia &&
+        Boolean(msgConvId) &&
+        (typeof shouldDownloadMedia !== "function" ||
+          Boolean(shouldDownloadMedia({ id: eventId, sequenceId, senderId, conversationId: msgConvId })));
+
+      // ดาวน์โหลดและถอดรหัสรูป/GIF/เสียง/ไฟล์เฉพาะข้อความที่ยังไม่ได้ส่งเข้า Discord (ประหยัด X API & แบนด์วิดท์)
       const decryptedFiles = [];
       const extraLinks = [];
       const seenKeys = new Set();
-      let detectMimeTypeFn = null;
-      try {
-        const sdk = await import("@xdevplatform/chat-xdk");
-        if (typeof sdk.detectMimeType === "function") {
-          detectMimeTypeFn = sdk.detectMimeType;
-        }
-      } catch {
-        // ignore
-      }
-
-      const pickExtFromMime = (mime) => {
-        const m = String(mime || "").toLowerCase();
-        if (m.includes("gif")) return "gif";
-        if (m.includes("png")) return "png";
-        if (m.includes("webp")) return "webp";
-        if (m.includes("jpeg") || m.includes("jpg")) return "jpg";
-        if (m.includes("mp4")) return "mp4";
-        if (m.includes("webm")) return "webm";
-        if (m.includes("mpeg") || m.includes("mp3")) return "mp3";
-        if (m.includes("wav")) return "wav";
-        if (m.includes("ogg")) return "ogg";
-        if (m.includes("aac") || m.includes("m4a")) return "m4a";
-        if (m.includes("pdf")) return "pdf";
-        return "";
-      };
 
       const tryDecryptMediaKey = async (mediaHashKey, rawFilename = "") => {
+        if (!allowMediaDownload) return;
         if (!mediaHashKey || seenKeys.has(mediaHashKey) || !item.originalB64) return;
         seenKeys.add(mediaHashKey);
         try {
           const encryptedBytes = await this.xApi.downloadChatMedia(
-            conversationId,
+            msgConvId,
             mediaHashKey
           );
           const plainBytes = this.chat.decryptFile({
@@ -443,7 +466,7 @@ class XChatEngine {
         }
       }
 
-      if (Array.isArray(ev.mediaHashes)) {
+      if (allowMediaDownload && Array.isArray(ev.mediaHashes)) {
         for (const mh of ev.mediaHashes) {
           const hk = mh && (mh.mediaHashKey || mh.media_hash_key);
           if (hk) {
@@ -459,9 +482,9 @@ class XChatEngine {
 
       messages.push({
         id: eventId,
-        sequenceId: ev.sequenceId ? String(ev.sequenceId) : eventId,
-        conversationId,
-        senderId: ev.senderId ? String(ev.senderId) : "",
+        sequenceId,
+        conversationId: msgConvId,
+        senderId,
         text: combinedText,
         hasAttachments: rawAttachments.length > 0 && uniqueLinks.length === 0,
         files: decryptedFiles,
@@ -472,7 +495,34 @@ class XChatEngine {
     }
 
     messages.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
-    return { rateLimited: false, messages };
+    const errorCount =
+      result && result.errors && typeof result.errors === "object"
+        ? Object.keys(result.errors).length
+        : 0;
+    return { messages, errorCount };
+  }
+
+  /** ดึงและถอดรหัสข้อความในห้องแชท */
+  async fetchAndDecryptConversation(
+    conversationId,
+    maxResults = 25,
+    { skipMedia = false, shouldDownloadMedia = null } = {}
+  ) {
+    const { rateLimited, rateLimit, events, keyEvents } =
+      await this.xApi.getChatConversationEvents(conversationId, maxResults);
+    if (rateLimited) return { rateLimited: true, rateLimit, messages: [] };
+
+    if (!this.isReady()) {
+      return { rateLimited: false, rateLimit, messages: [], rawEvents: events };
+    }
+
+    // ใส่ keyEvents ก่อน แล้วตามด้วย event เรียงจากเก่าไปใหม่เพื่อให้ keyChange ถูกประมวลผลก่อนข้อความ
+    const orderedBatch = [...keyEvents, ...[...events].reverse()];
+    const { messages } = await this.decryptRawEventBatch(conversationId, orderedBatch, {
+      skipMedia,
+      shouldDownloadMedia,
+    });
+    return { rateLimited: false, rateLimit, messages };
   }
 
   /** แปลงชนิดไฟล์เป็น X Chat Thrift MediaType (1=IMAGE, 2=GIF, 3=VIDEO, 4=AUDIO, 5=FILE, 6=SVG) */
@@ -493,9 +543,7 @@ class XChatEngine {
     const preparedUploads = [];
 
     if (Array.isArray(files) && files.length > 0) {
-      const { encryptedFileSize, detectImageDimensions } = await import(
-        "@xdevplatform/chat-xdk"
-      );
+      const { encryptedFileSize, detectImageDimensions } = await this.getSdk();
       attachmentDescriptors = [];
 
       for (const f of files) {
@@ -557,7 +605,7 @@ class XChatEngine {
     try {
       payload = this.chat.encryptMessage(encryptParams);
     } catch {
-      await this.fetchAndDecryptConversation(conversationId, 15);
+      await this.fetchAndDecryptConversation(conversationId, 15, { skipMedia: true });
       encryptParams.conversationId =
         this.xdkConvIdMap.get(conversationId) || xdkConvId;
       payload = this.chat.encryptMessage(encryptParams);
@@ -612,7 +660,7 @@ class XChatEngine {
 
     // ถ้ายังไม่มี conversation key ในแคช (เช่น เพิ่งรีสตาร์ท) ให้โหลด key events ของห้องนี้ก่อน
     if (!this.xdkConvIdMap.has(conversationId)) {
-      await this.fetchAndDecryptConversation(conversationId, 10);
+      await this.fetchAndDecryptConversation(conversationId, 10, { skipMedia: true });
     }
 
     if (!Array.isArray(files) || files.length === 0) {
@@ -653,7 +701,13 @@ class XChatEngine {
       lastResult = res;
       if (res && res.messageId) messageIds.push(res.messageId);
       const rid =
-        res && res.apiRes && (res.apiRes.id || res.apiRes.dm_event_id || res.apiRes.event_id);
+        res &&
+        res.apiRes &&
+        (res.apiRes.encoded_event_id ||
+          res.apiRes.sequence_id ||
+          res.apiRes.id ||
+          res.apiRes.dm_event_id ||
+          res.apiRes.event_id);
       if (rid) returnedIds.push(String(rid));
     }
 

@@ -41,9 +41,20 @@ class StateStore {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
     this.pruneProcessed();
+    const json = JSON.stringify(this.state, null, 2);
     const tmpFile = STATE_FILE + ".tmp";
-    fs.writeFileSync(tmpFile, JSON.stringify(this.state, null, 2), "utf8");
-    fs.renameSync(tmpFile, STATE_FILE);
+    try {
+      fs.writeFileSync(tmpFile, json, "utf8");
+      fs.renameSync(tmpFile, STATE_FILE);
+    } catch (err) {
+      // Fallback บน Windows/บาง container ที่ rename ทับไฟล์เดิมอาจติด EPERM/EBUSY
+      fs.writeFileSync(STATE_FILE, json, "utf8");
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch {
+        // ignore
+      }
+    }
   }
 
   pruneProcessed() {
@@ -164,6 +175,18 @@ class StateStore {
       if (convId && eventId) {
         this.state.convNewestEvent[convId] = String(eventId);
       }
+    }
+    this.save();
+  }
+
+  markProcessedBatchAndNewest(convId, eventId, processedEventIds = []) {
+    const now = Date.now();
+    for (const id of processedEventIds) {
+      if (id) this.state.processedIds[String(id)] = now;
+    }
+    if (convId && eventId) {
+      if (!this.state.convNewestEvent) this.state.convNewestEvent = {};
+      this.state.convNewestEvent[convId] = String(eventId);
     }
     this.save();
   }

@@ -1,4 +1,5 @@
 const MAX_FILE_BYTES = 25 * 1024 * 1024; // 25 MB
+const MEDIA_FETCH_TIMEOUT_MS = 20_000;
 
 const GIF_PROVIDER_REGEX =
   /^https?:\/\/(?:www\.)?(?:tenor\.com|klipy\.com|giphy\.com|media\.tenor\.com|media\d*\.giphy\.com|static\.klipy\.com)\/\S+$/i;
@@ -61,6 +62,7 @@ async function downloadMediaBytes(url, fallbackName = "media", expectedMime = ""
     headers: {
       "User-Agent": "Mozilla/5.0 (compatible; UTWO-DM-Bot/1.0)",
     },
+    signal: AbortSignal.timeout(MEDIA_FETCH_TIMEOUT_MS),
   });
   if (!res.ok) {
     throw new Error(`ดาวน์โหลดไฟล์ไม่สำเร็จ (${res.status})`);
@@ -132,7 +134,10 @@ async function resolveGifPageToDirectUrl(pageUrl, embeds = []) {
       if (/klipy\.com/i.test(c)) {
         const gifTry = c.replace(/\.mp4(\?.*)?$/i, ".gif$1");
         try {
-          const head = await fetch(gifTry, { method: "HEAD" });
+          const head = await fetch(gifTry, {
+            method: "HEAD",
+            signal: AbortSignal.timeout(8_000),
+          });
           if (head.ok) return gifTry;
         } catch {
           // ใช้ .mp4 เดิม
@@ -151,6 +156,7 @@ async function resolveGifPageToDirectUrl(pageUrl, embeds = []) {
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
         Accept: "text/html,application/xhtml+xml",
       },
+      signal: AbortSignal.timeout(MEDIA_FETCH_TIMEOUT_MS),
     });
     if (res.ok) {
       const contentType = res.headers.get("content-type") || "";

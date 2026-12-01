@@ -139,6 +139,7 @@ let instantSyncTimer = null;
 let webhookServer = null;
 let activeGuild = null;
 let chatPollCooldownUntil = 0;
+let chatEventsCooldownUntil = 0;
 let consecutiveRateLimits = 0;
 let lastRateLimitReason = "";
 let activeStream = null;
@@ -689,6 +690,7 @@ async function dispatchIncomingMessage(guild, { conv, msg, includesUsers = [] })
 
 function applyChatRateLimitCooldown(rateLimit, contextLabel = "conversations") {
   consecutiveRateLimits += 1;
+  const isEventsBucket = String(contextLabel).startsWith("events");
 
   let waitMs;
   if (rateLimit && rateLimit.waitMs && rateLimit.waitMs > 0) {
@@ -701,20 +703,35 @@ function applyChatRateLimitCooldown(rateLimit, contextLabel = "conversations") {
     waitMs = RATE_LIMIT_FALLBACK_STEPS_MS[stepIdx];
   }
 
-  chatPollCooldownUntil = Math.max(chatPollCooldownUntil, Date.now() + waitMs);
-  const resumeStr = formatBangkokTime(chatPollCooldownUntil);
-  const waitSec = Math.ceil((chatPollCooldownUntil - Date.now()) / 1000);
+  const untilMs = Date.now() + waitMs;
+  if (isEventsBucket) {
+    chatEventsCooldownUntil = Math.max(chatEventsCooldownUntil, untilMs);
+  } else {
+    chatPollCooldownUntil = Math.max(chatPollCooldownUntil, untilMs);
+  }
+
+  const activeUntil = isEventsBucket ? chatEventsCooldownUntil : chatPollCooldownUntil;
+  const resumeStr = formatBangkokTime(activeUntil);
+  const waitSec = Math.ceil((activeUntil - Date.now()) / 1000);
   lastRateLimitReason = (rateLimit && rateLimit.detail) || "Too Many Requests";
-  lastPollStatus = `Rate Limit (429) — พักถึง ${resumeStr}`;
+  if (!isEventsBucket) {
+    const scopeTag =
+      rateLimit && rateLimit.limitScope && rateLimit.limitScope !== "15m"
+        ? ` [${rateLimit.limitScope}]`
+        : "";
+    lastPollStatus = `Rate Limit (429)${scopeTag} — พักถึง ${resumeStr}`;
+  }
 
   const resetNote =
-    rateLimit && rateLimit.resetAtMs && rateLimit.resetAtMs > chatPollCooldownUntil + 5000
+    rateLimit && rateLimit.resetAtMs && rateLimit.resetAtMs > activeUntil + 5000
       ? ` (X รีเซ็ตจริง ${new Date(rateLimit.resetAtMs).toLocaleString("th-TH", { timeZone: "Asia/Bangkok" })})`
       : "";
+  const bucketNote =
+    rateLimit && rateLimit.bucketSummary ? ` [${rateLimit.bucketSummary}]` : "";
   const detailNote = lastRateLimitReason ? ` | ${lastRateLimitReason}` : "";
 
   console.warn(
-    `[UTWO-DM] โดน X Chat API Rate Limit (429) [${contextLabel}] — พักการดึงแชทถึง ${resumeStr} (อีก ${waitSec} วิ)${resetNote}${detailNote}`
+    `[UTWO-DM] โดน X Chat API Rate Limit (429) [${contextLabel}]${bucketNote} — พักถึง ${resumeStr} (อีก ${waitSec} วิ)${resetNote}${detailNote}`
   );
 }
 
@@ -1336,7 +1353,7 @@ async function syncSingleConversation(guild, conversationId) {
   if (isShuttingDown || !guild || !conversationId || !xChat || !xChat.isReady()) return;
 
   const convId = String(conversationId).replaceAll(":", "-");
-  if (Date.now() < chatPollCooldownUntil) {
+  if (Date.now() < chatEventsCooldownUntil) {
     pendingSyncAfterCooldown = true;
     scheduleNextPoll();
     return;
@@ -1435,7 +1452,7 @@ function scheduleSingleConversationSync(conversationId, reason = "stream") {
   if (!activeGuild || isShuttingDown || !conversationId) return;
   const convId = String(conversationId).replaceAll(":", "-");
 
-  if (Date.now() < chatPollCooldownUntil) {
+  if (Date.now() < chatEventsCooldownUntil) {
     pendingSyncAfterCooldown = true;
     scheduleNextPoll();
     return;

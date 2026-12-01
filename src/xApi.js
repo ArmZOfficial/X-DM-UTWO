@@ -19,6 +19,19 @@ function parseRateLimitHeaders(headers, bodyOrData = "") {
   const resetSec = parseOptionalInt(readHeader(headers, "x-rate-limit-reset"));
   const resetAtMs = resetSec && resetSec > 0 ? resetSec * 1000 : null;
 
+  // อ่านลิมิต 24 ชั่วโมงของ X API v2 ด้วย (เวลาชนลิมิต 24 ชม. X มักส่ง x-rate-limit-reset แค่ +15 นาทีมาด้วย)
+  const user24hLimit = parseOptionalInt(readHeader(headers, "x-user-limit-24hour-limit"));
+  const user24hRemaining = parseOptionalInt(readHeader(headers, "x-user-limit-24hour-remaining"));
+  const user24hResetSec = parseOptionalInt(readHeader(headers, "x-user-limit-24hour-reset"));
+  const user24hResetAtMs =
+    user24hResetSec && user24hResetSec > 0 ? user24hResetSec * 1000 : null;
+
+  const app24hLimit = parseOptionalInt(readHeader(headers, "x-app-limit-24hour-limit"));
+  const app24hRemaining = parseOptionalInt(readHeader(headers, "x-app-limit-24hour-remaining"));
+  const app24hResetSec = parseOptionalInt(readHeader(headers, "x-app-limit-24hour-reset"));
+  const app24hResetAtMs =
+    app24hResetSec && app24hResetSec > 0 ? app24hResetSec * 1000 : null;
+
   let retryAfterSec = null;
   const retryHeader = readHeader(headers, "retry-after");
   if (retryHeader) {
@@ -33,10 +46,20 @@ function parseRateLimitHeaders(headers, bodyOrData = "") {
     }
   }
 
+  let effectiveResetAtMs = resetAtMs;
+  let limitScope = "15m";
+  if (user24hRemaining === 0 && user24hResetAtMs) {
+    effectiveResetAtMs = user24hResetAtMs;
+    limitScope = "24h-user";
+  } else if (app24hRemaining === 0 && app24hResetAtMs) {
+    effectiveResetAtMs = app24hResetAtMs;
+    limitScope = "24h-app";
+  }
+
   let waitMs = null;
   const now = Date.now();
-  if (resetAtMs && resetAtMs > now) {
-    waitMs = resetAtMs - now + 3000;
+  if (effectiveResetAtMs && effectiveResetAtMs > now) {
+    waitMs = effectiveResetAtMs - now + 3000;
   } else if (retryAfterSec !== null && retryAfterSec > 0) {
     waitMs = retryAfterSec * 1000 + 3000;
   }
@@ -68,10 +91,30 @@ function parseRateLimitHeaders(headers, bodyOrData = "") {
     }
   }
 
+  const bucketTags = [];
+  if (limit !== null || remaining !== null) {
+    bucketTags.push(`15m=${remaining ?? "?"}/${limit ?? "?"}`);
+  }
+  if (user24hLimit !== null || user24hRemaining !== null) {
+    bucketTags.push(`24h-user=${user24hRemaining ?? "?"}/${user24hLimit ?? "?"}`);
+  }
+  if (app24hLimit !== null || app24hRemaining !== null) {
+    bucketTags.push(`24h-app=${app24hRemaining ?? "?"}/${app24hLimit ?? "?"}`);
+  }
+
   return {
     limit,
     remaining,
-    resetAtMs,
+    resetAtMs: effectiveResetAtMs,
+    shortResetAtMs: resetAtMs,
+    user24hLimit,
+    user24hRemaining,
+    user24hResetAtMs,
+    app24hLimit,
+    app24hRemaining,
+    app24hResetAtMs,
+    limitScope,
+    bucketSummary: bucketTags.join(", "),
     retryAfterSec,
     waitMs,
     detail,

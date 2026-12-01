@@ -360,6 +360,7 @@ function buildGuideEmbed() {
           "› `!close`  —  ลบ/ปิดห้องลูกค้าเมื่อจบเคส *(หากทักมาใหม่ บอทจะเปิดห้องใหม่ให้เอง)*",
           "› `!info`  —  ดูข้อมูลลูกค้าและลิงก์เปิดแชทบน X",
           "› `!ping`  —  เช็กสถานะบอท, โควต้า X API และรอบอัปเดตล่าสุด",
+          "› `!credit`  —  เช็กยอดเครดิต X API ที่เติมไว้ (USD)",
           "› `!sync`  —  สั่งดึงแชททันที (หากไม่ได้ติดพัก Rate Limit)",
           "› `!guide`  —  ส่งคู่มือนี้ซ้ำอีกครั้ง",
         ].join("\n"),
@@ -856,8 +857,17 @@ async function pollXChat(guild) {
       }
     }
   } catch (err) {
-    lastPollStatus = `Error: ${err.message}`;
-    console.error("[UTWO-DM] เกิดข้อผิดพลาดตอนเช็ก X Chat:", err.message);
+    if (err && err.status === 402) {
+      chatPollCooldownUntil = Date.now() + 10 * 60 * 1000;
+      const resumeStr = formatBangkokTime(chatPollCooldownUntil);
+      lastPollStatus = `เครดิต X หมด (402) — พักถึง ${resumeStr}`;
+      console.error(
+        `[UTWO-DM] เครดิต X API หมด (402 Payment Required) — พักการดึงแชทถึง ${resumeStr} กรุณาเติมเครดิตที่ https://console.x.com`
+      );
+    } else {
+      lastPollStatus = `Error: ${err.message}`;
+      console.error("[UTWO-DM] เกิดข้อผิดพลาดตอนเช็ก X Chat:", err.message);
+    }
   } finally {
     isPolling = false;
     lastPollFinishedAt = Date.now();
@@ -1752,6 +1762,80 @@ client.on(Events.MessageCreate, async (message) => {
     ].filter(Boolean);
 
     await message.reply(`◈ **UTWO-DM**  ┃  ${parts.join("  ·  ")}`);
+    return;
+  }
+
+  if (rawText === "!credit" || rawText === "!credits") {
+    try {
+      const { rateLimited, rateLimit, credits } = await xApi.getUsageCredits();
+      if (rateLimited) {
+        const waitHint =
+          rateLimit && rateLimit.resetAtMs
+            ? ` (รีเซ็ตเวลา ${formatBangkokTime(rateLimit.resetAtMs)})`
+            : "";
+        await message.reply(`⏳ **โดน X API Rate Limit (429)** ตอนเช็กเครดิต${waitHint}`);
+        return;
+      }
+
+      const fmtUsd = (n) => {
+        const num = Number(n) || 0;
+        return num < 0 ? `-$${Math.abs(num).toFixed(2)}` : `$${num.toFixed(2)}`;
+      };
+
+      const statusColor =
+        credits.totalBalance <= 0
+          ? 0xef4444
+          : credits.totalBalance < 5
+            ? 0xf59e0b
+            : 0x22c55e;
+
+      const creditEmbed = new EmbedBuilder()
+        .setColor(statusColor)
+        .setTitle("◈  X API Credits  ┃  ยอดเครดิตคงเหลือ")
+        .setURL("https://console.x.com")
+        .addFields(
+          {
+            name: "▸ ยอดใช้ได้รวม (Total)",
+            value: `**${fmtUsd(credits.totalBalance)} USD**`,
+            inline: true,
+          },
+          {
+            name: "▸ เครดิตที่เติมไว้ (Prepaid)",
+            value: `${fmtUsd(credits.prepaidBalance)} USD`,
+            inline: true,
+          },
+          {
+            name: "▸ เครดิตฟรี (Free)",
+            value: `${fmtUsd(credits.freeBalance)} USD`,
+            inline: true,
+          }
+        )
+        .setFooter({ text: "UTWO-DM  ·  กดหัวข้อเพื่อเปิด X Developer Console" })
+        .setTimestamp();
+
+      if (credits.freeGrants.length > 0) {
+        const grantLines = credits.freeGrants.slice(0, 5).map((g) => {
+          const expStr = g.expiresAt
+            ? new Date(g.expiresAt).toLocaleDateString("th-TH", {
+                timeZone: "Asia/Bangkok",
+                day: "2-digit",
+                month: "short",
+                year: "numeric",
+              })
+            : "ไม่หมดอายุ";
+          return `› ${fmtUsd(g.amount)} USD  *(หมดอายุ: ${expStr})*`;
+        });
+        creditEmbed.addFields({
+          name: "▸ รายละเอียด Free Grants",
+          value: grantLines.join("\n"),
+        });
+      }
+
+      await message.reply({ embeds: [creditEmbed] });
+    } catch (err) {
+      await message.reply(`✕ **เช็กเครดิตไม่สำเร็จ** : \`${err.message}\``);
+      console.error("[UTWO-DM] เช็กเครดิต X API ไม่สำเร็จ:", err.message);
+    }
     return;
   }
 

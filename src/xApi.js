@@ -86,6 +86,7 @@ function inferBucketFromUrl(url) {
   if (s.includes("/2/chat/media/upload")) return "media_upload";
   if (s.includes("/2/chat/media/")) return "media_download";
   if (s.includes("/2/activity/stream")) return "activity_stream";
+  if (s.includes("/2/usage/credits")) return "usage_credits";
   if (s.includes("/public_keys")) return "public_keys";
   if (s.includes("/2/users")) return "users";
   return null;
@@ -387,6 +388,39 @@ class XApiClient {
       idleTimeoutMs: 65_000,
       ...options,
     });
+  }
+
+  // ================= Usage & Credits (/2/usage/credits) =================
+
+  async getUsageCredits() {
+    if (!this.bearerToken && !this.hasOAuth2()) {
+      throw new Error("ต้องตั้งค่า X_BEARER_TOKEN หรือ OAuth 2.0 Token เพื่อเช็กยอดเครดิต X API");
+    }
+
+    const res = await this._callSdk("usage_credits", (sdk) => sdk.usage.getCredits());
+    if (res.rateLimited) {
+      return { rateLimited: true, rateLimit: res.rateLimit, credits: null };
+    }
+
+    const d = (res.data && res.data.data) || {};
+    const rawGrants = Array.isArray(d.freeGrants || d.free_grants)
+      ? d.freeGrants || d.free_grants
+      : [];
+    const freeGrants = rawGrants.map((g) => ({
+      amount: Number(g && g.amount) || 0,
+      expiresAt: (g && (g.expiresAt || g.expires_at)) || null,
+    }));
+
+    return {
+      rateLimited: false,
+      rateLimit: res.rateLimit,
+      credits: {
+        totalBalance: Number(d.totalBalance ?? d.total_balance ?? 0),
+        prepaidBalance: Number(d.prepaidBalance ?? d.prepaid_balance ?? 0),
+        freeBalance: Number(d.freeBalance ?? d.free_balance ?? 0),
+        freeGrants,
+      },
+    };
   }
 
   // ================= Users & Public Keys =================

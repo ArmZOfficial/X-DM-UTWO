@@ -51,7 +51,8 @@ const CONFIG = {
   // App-only Bearer Token สำหรับต่อ X Real-time Activity Stream (/2/activity/stream) เด้งใน ~1 วินาที
   xBearerToken: String(process.env.X_BEARER_TOKEN || "").trim(),
 
-  pollIntervalSec: Math.max(Number(process.env.POLL_INTERVAL_SEC) || 75, 65),
+  // ขั้นต่ำ 95 วิ (ค่าเริ่มต้น 100 วิ = ~864 ครั้ง/วัน) เพื่อไม่ชนลิมิต 1,000 ครั้ง/24 ชม. ของ X Chat แม้ตอน Stream หลุด
+  pollIntervalSec: Math.max(Number(process.env.POLL_INTERVAL_SEC) || 100, 95),
   // เมื่อ Real-time Stream ออนไลน์อยู่ จะชะลอ Polling เป็นแค่ตัวสำรอง (ลดการกินโควต้า X API ~77%)
   streamFallbackPollSec: Math.max(Number(process.env.STREAM_FALLBACK_POLL_SEC) || 300, 120),
   maxConversations: Math.min(Math.max(Number(process.env.MAX_DM_RESULTS) || 15, 1), 100),
@@ -386,29 +387,32 @@ function buildGuideEmbed() {
 async function syncGuideMessage(guideChannel) {
   try {
     const embed = buildGuideEmbed();
-    const pinned = await guideChannel.messages.fetchPinned().catch(() => null);
     let guideMsg = null;
 
-    if (pinned) {
-      guideMsg = pinned.find(
-        (m) =>
-          m.author &&
-          m.author.id === client.user.id &&
-          Array.isArray(m.embeds) &&
-          m.embeds.some((e) => String(e.title || "").includes("คู่มือการใช้งาน"))
-      );
+    const isGuideMessage = (m) =>
+      m &&
+      m.author &&
+      m.author.id === client.user.id &&
+      Array.isArray(m.embeds) &&
+      m.embeds.some((e) => String(e.title || "").includes("คู่มือการใช้งาน"));
+
+    if (typeof guideChannel.messages.fetchPins === "function") {
+      const pinsRes = await guideChannel.messages.fetchPins().catch(() => null);
+      if (pinsRes && Array.isArray(pinsRes.items)) {
+        const found = pinsRes.items.find((item) => isGuideMessage(item && item.message));
+        if (found) guideMsg = found.message;
+      }
+    } else if (typeof guideChannel.messages.fetchPinned === "function") {
+      const pinned = await guideChannel.messages.fetchPinned().catch(() => null);
+      if (pinned) {
+        guideMsg = pinned.find((m) => isGuideMessage(m));
+      }
     }
 
     if (!guideMsg) {
       const recent = await guideChannel.messages.fetch({ limit: 15 }).catch(() => null);
       if (recent) {
-        guideMsg = recent.find(
-          (m) =>
-            m.author &&
-            m.author.id === client.user.id &&
-            Array.isArray(m.embeds) &&
-            m.embeds.some((e) => String(e.title || "").includes("คู่มือการใช้งาน"))
-        );
+        guideMsg = recent.find((m) => isGuideMessage(m));
       }
     }
 

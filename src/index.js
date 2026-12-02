@@ -144,11 +144,13 @@ let chatEventsCooldownUntil = 0;
 let consecutiveRateLimits = 0;
 let lastRateLimitReason = "";
 let activeStream = null;
+let activeStreamAbort = null;
 let streamReconnectTimer = null;
 let streamStopped = false;
 let streamConnected = false;
 let streamReconnectCount = 0;
 let lastStreamDisconnectedAt = 0;
+let lastReconnectSyncAt = 0;
 let isShuttingDown = false;
 const pendingOAuthStates = new Map(); // state -> { codeVerifier, redirectUri, createdAt }
 const singleConvTimers = new Map(); // convId -> timeout handle
@@ -167,6 +169,18 @@ const MAX_SINGLE_COOLDOWN_SLEEP_MS = 30 * 60 * 1000;
 
 function formatBangkokTime(ms) {
   return new Date(ms).toLocaleTimeString("th-TH", { timeZone: "Asia/Bangkok" });
+}
+
+function formatDurationTh(ms) {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  if (totalSec < 60) return `${totalSec} วิ`;
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) {
+    return mins > 0 ? `${hours} ชม. ${mins} นาที` : `${hours} ชม.`;
+  }
+  return secs > 0 ? `${mins} นาที ${secs} วิ` : `${mins} นาที`;
 }
 
 function getEffectivePollIntervalSec() {
@@ -1485,8 +1499,14 @@ async function handleRealtimeSignal(source, parsedObj) {
 
   if (info.errors) {
     const firstErr = info.errors[0] || {};
+    const title = firstErr.title || "server-notice";
+    const disconnectType =
+      firstErr.disconnect_type && firstErr.disconnect_type !== title
+        ? ` (${firstErr.disconnect_type})`
+        : "";
+    const detail = firstErr.detail ? ` — ${firstErr.detail}` : "";
     console.warn(
-      `[UTWO-DM] X Activity Stream แจ้งเตือนจากเซิร์ฟเวอร์: ${firstErr.title || firstErr.detail || JSON.stringify(firstErr).slice(0, 200)}`
+      `[UTWO-DM] X Activity Stream แจ้งเตือนจากเซิร์ฟเวอร์: ${title}${disconnectType}${detail}`
     );
     return;
   }
@@ -1602,6 +1622,14 @@ function stopActivityStream() {
     }
     activeStream = null;
   }
+  if (activeStreamAbort) {
+    try {
+      activeStreamAbort.abort();
+    } catch {
+      // ignore
+    }
+    activeStreamAbort = null;
+  }
   streamConnected = false;
 }
 
@@ -1615,16 +1643,19 @@ function startActivityStream() {
 
   streamStopped = false;
   let backoffMs = 5_000;
+  let consecutiveServerDisconnects = 0;
+  let lastServerDisconnectAt = 0;
 
-  const scheduleReconnect = (delayMs, reasonLabel = "") => {
+  const scheduleReconnect = (delayMs, reasonLabel = "", aliveMs = 0) => {
     if (streamStopped || isShuttingDown) return;
     if (streamReconnectTimer) clearTimeout(streamReconnectTimer);
     const jitter = Math.floor(Math.random() * 2000);
     const finalDelay = Math.max(2000, delayMs + jitter);
     streamReconnectCount += 1;
     if (reasonLabel) {
+      const uptimeNote = aliveMs >= 1000 ? ` · ออนไลน์มา ${formatDurationTh(aliveMs)}` : "";
       console.warn(
-        `[UTWO-DM] X Activity Stream หลุดการเชื่อมต่อ (${reasonLabel}) — เชื่อมใหม่ใน ${Math.ceil(finalDelay / 1000)} วิ`
+        `[UTWO-DM] X Activity Stream หลุดการเชื่อมต่อ (${reasonLabel}${uptimeNote}) — เชื่อมใหม่ใน ${Math.ceil(finalDelay / 1000)} วิ`
       );
     }
     streamReconnectTimer = setTimeout(() => {
@@ -1636,10 +1667,15 @@ function startActivityStream() {
   const formatStreamErr = (err) => {
     if (!err) return "unknown error";
     const base = err.message || String(err);
-    const cause =
-      err.cause && (err.cause.code || err.cause.message)
-        ? ` (${err.cause.code || err.cause.message})`
-        : "";
+    const causeCode = err.cause && err.cause.code;
+    const causeMsg = err.cause && err.cause.message;
+    if (causeCode === "UND_ERR_SOCKET") {
+      return "เซิร์ฟเวอร์รีเฟรชซ็อกเก็ต (UND_ERR_SOCKET)";
+    }
+    if (causeCode === "ECONNRESET") {
+      return "การเชื่อมต่อถูกรีเซ็ต (ECONNRESET)";
+    }
+    const cause = causeCode || causeMsg ? ` (${causeCode || causeMsg})` : "";
     return `${base}${cause}`;
   };
 
@@ -1649,12 +1685,14 @@ function startActivityStream() {
     let connectedAt = 0;
     let closed = false;
     let currentStream = null;
-    const handshakeAbort = new AbortController();
+    let lastServerDisconnect = null;
+    const streamAbort = new AbortController();
+    activeStreamAbort = streamAbort;
     let handshakeTimer = setTimeout(() => {
       if (!connectedAt) {
-        handshakeAbort.abort(new Error("เชื่อมต่อเกิน 25 วินาที (connect timeout)"));
+        streamAbort.abort(new Error("เชื่อมต่อเกิน 35 วินาที (connect timeout)"));
       }
-    }, 25_000);
+    }, 35_000);
 
     const clearHandshakeTimer = () => {
       if (handshakeTimer) {
@@ -1680,6 +1718,19 @@ function startActivityStream() {
         currentStream = null;
       }
 
+      // สั่ง abort fetch signal ด้วยเสมอ เพื่อให้ undici ปิด TCP socket เดิมทันที
+      // ป้องกันซ็อกเก็ตค้างฝั่งเซิร์ฟเวอร์จนโดน X เตะ operational-disconnect ซ้อน
+      if (!streamAbort.signal.aborted) {
+        try {
+          streamAbort.abort();
+        } catch {
+          // ignore
+        }
+      }
+      if (activeStreamAbort === streamAbort) {
+        activeStreamAbort = null;
+      }
+
       const wasConnected = streamConnected;
       const aliveMs = connectedAt > 0 ? Date.now() - connectedAt : 0;
       streamConnected = false;
@@ -1692,31 +1743,54 @@ function startActivityStream() {
 
       if (streamStopped || isShuttingDown) return;
 
+      const effectiveReason =
+        lastServerDisconnect && (!reasonLabel || reasonLabel === "Connection closed")
+          ? lastServerDisconnect
+          : reasonLabel;
+
       if (customDelayMs !== null) {
-        scheduleReconnect(customDelayMs, reasonLabel);
+        scheduleReconnect(customDelayMs, effectiveReason, aliveMs);
+        return;
+      }
+
+      if (lastServerDisconnect) {
+        // กรณี X สั่งตัดเอง (เช่น operational-disconnect / TooManyConnections)
+        // ให้พักอย่างน้อย 10 วิ และถ้าเกิดซ้ำภายใน 5 นาทีให้เพิ่ม backoff เพื่อไม่ให้ชนสล็อตเดิมซ้ำๆ
+        const now = Date.now();
+        if (now - lastServerDisconnectAt < 5 * 60 * 1000) {
+          consecutiveServerDisconnects += 1;
+        } else {
+          consecutiveServerDisconnects = 1;
+        }
+        lastServerDisconnectAt = now;
+        const serverDelay = Math.min(10_000 * Math.pow(2, consecutiveServerDisconnects - 1), 120_000);
+        backoffMs = Math.max(backoffMs, serverDelay);
+        scheduleReconnect(serverDelay, effectiveReason, aliveMs);
         return;
       }
 
       // รีเซ็ต backoff เฉพาะเมื่อเชื่อมต่อเสถียรเกิน 60 วินาทีเท่านั้น กันลูปเด้งรัวๆ
       if (aliveMs >= 60_000) {
         backoffMs = 5_000;
+        consecutiveServerDisconnects = 0;
       } else {
         backoffMs = Math.min(backoffMs * 2, 120_000);
       }
 
-      scheduleReconnect(backoffMs, reasonLabel);
+      scheduleReconnect(backoffMs, effectiveReason, aliveMs);
     };
 
     try {
       const stream = await xApi.openActivityStream({
         autoReconnect: false,
         idleTimeoutMs: 65_000,
-        signal: handshakeAbort.signal,
+        signal: streamAbort.signal,
       });
       clearHandshakeTimer();
 
       if (streamStopped || isShuttingDown) {
         stream.close();
+        if (!streamAbort.signal.aborted) streamAbort.abort();
         return;
       }
 
@@ -1731,8 +1805,16 @@ function startActivityStream() {
       // ชะลอ Polling ลงเป็น Fallback ทันทีเมื่อ Stream ออนไลน์
       scheduleNextPoll();
 
-      // ถ้าเคยหลุดไปเกิน 15 วิ ให้ซิงก์เก็บตก 1 รอบ (ถ้าไม่ได้ติด 429)
-      if (lastStreamDisconnectedAt > 0 && Date.now() - lastStreamDisconnectedAt > 15_000) {
+      // ซิงก์เก็บตกเฉพาะกรณีหลุดไปเกิน 15 วิ และยังไม่มีรอบ Poll วิ่งเก็บไปแล้ว (กันยิงซ้ำถี่ๆ ตอนสตรีมแกว่ง)
+      const disconnectedAt = lastStreamDisconnectedAt;
+      lastStreamDisconnectedAt = 0;
+      if (
+        disconnectedAt > 0 &&
+        Date.now() - disconnectedAt > 15_000 &&
+        lastPollFinishedAt < disconnectedAt &&
+        Date.now() - lastReconnectSyncAt >= 120_000
+      ) {
+        lastReconnectSyncAt = Date.now();
         triggerInstantSync("stream:reconnected");
       }
 
@@ -1745,6 +1827,11 @@ function startActivityStream() {
           !eventObj.payload
         ) {
           return;
+        }
+        if (eventObj && Array.isArray(eventObj.errors) && eventObj.errors.length > 0) {
+          const firstErr = eventObj.errors[0] || {};
+          lastServerDisconnect =
+            firstErr.disconnect_type || firstErr.title || "server-disconnect";
         }
         lastWebhookAt = new Date();
         void handleRealtimeSignal("stream", eventObj);
@@ -2324,6 +2411,7 @@ function gracefulShutdown(signal) {
   for (const t of singleConvTimers.values()) clearTimeout(t);
   singleConvTimers.clear();
   stopActivityStream();
+  xApi.close();
   if (webhookServer) {
     try {
       webhookServer.close();

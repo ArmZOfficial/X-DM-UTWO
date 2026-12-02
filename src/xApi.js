@@ -1,5 +1,17 @@
 const { Client, OAuth1, ApiError, HttpClient } = require("@xdevplatform/xdk");
 
+let undiciFetch = null;
+let UndiciAgent = null;
+try {
+  const undici = require("undici");
+  if (typeof undici.fetch === "function" && typeof undici.Agent === "function") {
+    undiciFetch = undici.fetch;
+    UndiciAgent = undici.Agent;
+  }
+} catch {
+  // ถ้าไม่มีแพ็กเกจ undici แยก จะใช้ globalThis.fetch ของ Node ตามปกติ
+}
+
 function parseOptionalInt(val) {
   if (val === null || val === undefined || val === "") return null;
   const n = Number(val);
@@ -200,8 +212,43 @@ class XApiClient {
     this._refreshPromise = null;
     this.lastRateLimits = {};
     this.chatMediaAppendMode = null;
+    this._streamAgent = null;
 
     this.xdk = this._createXdkClient();
+  }
+
+  _getStreamAgent() {
+    if (!UndiciAgent) return null;
+    if (!this._streamAgent) {
+      // แยก HTTP/1.1 connection pool สำหรับ Activity Stream โดยเฉพาะ:
+      // - bodyTimeout: 0 ไม่ให้ undici ตัด stream เองตอนเงียบเกิน 5 นาที (ใช้ idleTimeoutMs ของ XDK คุมแทน)
+      // - keepAliveTimeout สั้น เพื่อเปิดซ็อกเก็ต TLS ใหม่เสมอ ไม่ไปยืมซ็อกเก็ตเก่าจาก REST API ที่ใกล้หมดอายุบน Cloudflare
+      // - TCP keepAlive ทุก 25 วิ เพื่อกัน NAT/ไฟร์วอลล์ใน container ตัดการเชื่อมต่อเงียบๆ (ECONNRESET)
+      this._streamAgent = new UndiciAgent({
+        bodyTimeout: 0,
+        headersTimeout: 35_000,
+        keepAliveTimeout: 1_000,
+        keepAliveMaxTimeout: 1_000,
+        pipelining: 0,
+        connect: {
+          keepAlive: true,
+          keepAliveInitialDelay: 25_000,
+        },
+      });
+    }
+    return this._streamAgent;
+  }
+
+  close() {
+    if (this._streamAgent) {
+      const agent = this._streamAgent;
+      this._streamAgent = null;
+      try {
+        void agent.close();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   hasOAuth2() {
@@ -227,8 +274,26 @@ class XApiClient {
     const origRequest = baseHttp.request.bind(baseHttp);
 
     baseHttp.request = async (url, options = {}) => {
-      const response = await origRequest(url, options);
-      const bucket = inferBucketFromUrl(url);
+      const urlStr = String(url || "");
+      let response;
+      if (urlStr.includes("/2/activity/stream") && undiciFetch) {
+        const agent = this._getStreamAgent();
+        const hdrs =
+          options.headers && typeof options.headers.entries === "function"
+            ? Object.fromEntries(options.headers.entries())
+            : options.headers;
+        response = await undiciFetch(urlStr, {
+          method: options.method || "GET",
+          headers: hdrs,
+          body: options.body,
+          signal: options.signal,
+          dispatcher: agent || undefined,
+        });
+      } else {
+        response = await origRequest(url, options);
+      }
+
+      const bucket = inferBucketFromUrl(urlStr);
       if (bucket && response && response.headers) {
         const rl = parseRateLimitHeaders(response.headers);
         if (rl.limit !== null || rl.remaining !== null || rl.resetAtMs !== null) {
@@ -426,11 +491,17 @@ class XApiClient {
     if (!this.bearerToken) {
       throw new Error("ยังไม่ได้ตั้ง X_BEARER_TOKEN สำหรับ X Activity Stream");
     }
-    return this.xdk.stream.activity({
+    const stream = await this.xdk.stream.activity({
       autoReconnect: false,
       idleTimeoutMs: 65_000,
       ...options,
     });
+    // ลบ default error listener ของ XDK ที่ชอบพิมพ์ stack trace ยาวๆ ("Stream error: TypeError: terminated ...")
+    // ทุกครั้งที่ Cloudflare/X รีเฟรชซ็อกเก็ต เพื่อให้ฝั่งบอทจัดการและแสดง log แบบกระชับเองจุดเดียว
+    if (stream && stream.eventListeners instanceof Map) {
+      stream.eventListeners.delete("error");
+    }
+    return stream;
   }
 
   // ================= Usage & Credits (/2/usage/credits) =================

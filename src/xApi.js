@@ -184,6 +184,103 @@ function normalizeSentPayload(data) {
 
 const DEFAULT_API_TIMEOUT_MS = 25_000;
 const MEDIA_TIMEOUT_MS = 60_000;
+const MAX_TRANSIENT_READ_RETRIES = 2;
+const TRANSIENT_RETRY_BASE_MS = 1_500;
+
+const TRANSIENT_HTTP_STATUSES = new Set([500, 502, 503, 504, 520, 521, 522, 523, 524]);
+const RETRYABLE_READ_BUCKETS = new Set([
+  "conversations",
+  "events",
+  "users",
+  "public_keys",
+  "usage_credits",
+  "media_download",
+  "dm_events",
+]);
+const TRANSIENT_ERR_CODES = new Set([
+  "REQUEST_TIMEOUT",
+  "ABORT_ERR",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+  "HPE_INVALID_EOF_STATE",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "EAI_AGAIN",
+]);
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function extractErrorCode(err) {
+  if (!err || typeof err !== "object") return "";
+  return String(
+    err.code ||
+      (err.cause && err.cause.code) ||
+      (err.cause && err.cause.cause && err.cause.cause.code) ||
+      (err.data && typeof err.data === "object" && (err.data.code || (err.data.cause && err.data.cause.code))) ||
+      ""
+  );
+}
+
+function isTransientXApiError(err) {
+  if (!err) return false;
+  if (err.transient === true) return true;
+  if (err.rateLimited === true) return false;
+
+  const status = typeof err.status === "number" ? err.status : null;
+  if (status !== null && status > 0) {
+    return TRANSIENT_HTTP_STATUSES.has(status);
+  }
+
+  if (err instanceof ApiError && err.status === 0) {
+    return true;
+  }
+
+  const code = extractErrorCode(err);
+  if (code && TRANSIENT_ERR_CODES.has(code)) {
+    return true;
+  }
+
+  const name = String(
+    err.name || (err.data && typeof err.data === "object" && err.data.name) || ""
+  );
+  if (name === "AbortError" || name === "TimeoutError") {
+    return true;
+  }
+
+  const msg = String(err.message || "");
+  return /This operation was aborted|Request timed out|fetch failed|network error|socket|timeout|ECONNRESET|ETIMEDOUT|HPE_INVALID_EOF_STATE|HTTP 5(?:0[0234]|2[0-4])/i.test(
+    msg
+  );
+}
+
+function isTimeoutError(err) {
+  if (!err) return false;
+  const code = extractErrorCode(err);
+  if (
+    code === "REQUEST_TIMEOUT" ||
+    code === "UND_ERR_CONNECT_TIMEOUT" ||
+    code === "UND_ERR_HEADERS_TIMEOUT" ||
+    code === "UND_ERR_BODY_TIMEOUT" ||
+    code === "ETIMEDOUT"
+  ) {
+    return true;
+  }
+  const name = String(
+    err.name || (err.data && typeof err.data === "object" && err.data.name) || ""
+  );
+  if (name === "AbortError" || name === "TimeoutError") return true;
+  return /This operation was aborted|Request timed out|timed out|timeout/i.test(
+    String(err.message || "")
+  );
+}
 
 class XApiClient {
   constructor({
@@ -213,6 +310,7 @@ class XApiClient {
     this.lastRateLimits = {};
     this.chatMediaAppendMode = null;
     this._streamAgent = null;
+    this._restAgent = null;
 
     this.xdk = this._createXdkClient();
   }
@@ -222,31 +320,56 @@ class XApiClient {
     if (!this._streamAgent) {
       // แยก HTTP/1.1 connection pool สำหรับ Activity Stream โดยเฉพาะ:
       // - bodyTimeout: 0 ไม่ให้ undici ตัด stream เองตอนเงียบเกิน 5 นาที (ใช้ idleTimeoutMs ของ XDK คุมแทน)
+      // - connectTimeout 20 วิ + headersTimeout 40 วิ เผื่อช่วง X/Cloudflare เปิดสตรีมช้า
       // - keepAliveTimeout สั้น เพื่อเปิดซ็อกเก็ต TLS ใหม่เสมอ ไม่ไปยืมซ็อกเก็ตเก่าจาก REST API ที่ใกล้หมดอายุบน Cloudflare
-      // - TCP keepAlive ทุก 25 วิ เพื่อกัน NAT/ไฟร์วอลล์ใน container ตัดการเชื่อมต่อเงียบๆ (ECONNRESET)
+      // - TCP keepAlive ทุก 15 วิ เพื่อกัน NAT/ไฟร์วอลล์ใน container ตัดการเชื่อมต่อเงียบๆ (ECONNRESET)
       this._streamAgent = new UndiciAgent({
         bodyTimeout: 0,
-        headersTimeout: 35_000,
+        connectTimeout: 20_000,
+        headersTimeout: 40_000,
         keepAliveTimeout: 1_000,
         keepAliveMaxTimeout: 1_000,
         pipelining: 0,
         connect: {
           keepAlive: true,
-          keepAliveInitialDelay: 25_000,
+          keepAliveInitialDelay: 15_000,
         },
       });
     }
     return this._streamAgent;
   }
 
+  _getRestAgent() {
+    if (!UndiciAgent) return null;
+    if (!this._restAgent) {
+      // แยก connection pool สำหรับ REST API โดยเฉพาะ เพื่อกันซ็อกเก็ตค้างจาก global pool
+      // และปิดซ็อกเก็ตว่างหลัง 5 วิ ลดโอกาสยืมซ็อกเก็ตที่ Cloudflare ปิดไปแล้วจนเกิด timeout/522
+      this._restAgent = new UndiciAgent({
+        connectTimeout: 15_000,
+        headersTimeout: 30_000,
+        bodyTimeout: 65_000,
+        keepAliveTimeout: 5_000,
+        keepAliveMaxTimeout: 15_000,
+        pipelining: 0,
+        connect: {
+          keepAlive: true,
+          keepAliveInitialDelay: 15_000,
+        },
+      });
+    }
+    return this._restAgent;
+  }
+
   close() {
-    if (this._streamAgent) {
-      const agent = this._streamAgent;
-      this._streamAgent = null;
-      try {
-        void agent.close();
-      } catch {
-        // ignore
+    for (const key of ["_streamAgent", "_restAgent"]) {
+      const agent = this[key];
+      if (agent) {
+        this[key] = null;
+        try {
+          void agent.close();
+        } catch {
+          // ignore
+        }
       }
     }
   }
@@ -275,20 +398,71 @@ class XApiClient {
 
     baseHttp.request = async (url, options = {}) => {
       const urlStr = String(url || "");
+      const isStream = urlStr.includes("/2/activity/stream");
+      const isMedia = urlStr.includes("/2/chat/media/");
+      const isFormDataBody =
+        typeof FormData !== "undefined" && options.body instanceof FormData;
+
       let response;
-      if (urlStr.includes("/2/activity/stream") && undiciFetch) {
-        const agent = this._getStreamAgent();
+      if (undiciFetch && !isFormDataBody) {
+        const agent = isStream ? this._getStreamAgent() : this._getRestAgent();
         const hdrs =
           options.headers && typeof options.headers.entries === "function"
             ? Object.fromEntries(options.headers.entries())
             : options.headers;
-        response = await undiciFetch(urlStr, {
-          method: options.method || "GET",
-          headers: hdrs,
-          body: options.body,
-          signal: options.signal,
-          dispatcher: agent || undefined,
-        });
+
+        const effectiveTimeoutMs = isStream
+          ? 0
+          : isMedia
+            ? Math.max(Number(options.timeout) || 0, MEDIA_TIMEOUT_MS)
+            : options.timeout === 0
+              ? 0
+              : Number(options.timeout) > 0
+                ? Number(options.timeout)
+                : DEFAULT_API_TIMEOUT_MS;
+
+        let signal = options.signal;
+        let timeoutId;
+        let onCallerAbort;
+        if (effectiveTimeoutMs > 0) {
+          const controller = new AbortController();
+          if (options.signal) {
+            if (options.signal.aborted) {
+              controller.abort(options.signal.reason);
+            } else {
+              onCallerAbort = () => controller.abort(options.signal.reason);
+              options.signal.addEventListener("abort", onCallerAbort, { once: true });
+            }
+          }
+          timeoutId = setTimeout(() => {
+            const te = new Error(
+              `Request timed out after ${Math.round(effectiveTimeoutMs / 1000)}s`
+            );
+            te.code = "REQUEST_TIMEOUT";
+            controller.abort(te);
+          }, effectiveTimeoutMs);
+          if (typeof timeoutId.unref === "function") {
+            timeoutId.unref();
+          }
+          signal = controller.signal;
+        }
+
+        try {
+          response = await undiciFetch(urlStr, {
+            method: options.method || "GET",
+            headers: hdrs,
+            body: options.body,
+            signal,
+            dispatcher: agent || undefined,
+          });
+        } finally {
+          if (timeoutId !== undefined) {
+            clearTimeout(timeoutId);
+          }
+          if (onCallerAbort && options.signal) {
+            options.signal.removeEventListener("abort", onCallerAbort);
+          }
+        }
       } else {
         response = await origRequest(url, options);
       }
@@ -377,11 +551,13 @@ class XApiClient {
         headers.Authorization = `Basic ${basic}`;
       }
 
-      const res = await fetch("https://api.x.com/2/oauth2/token", {
+      const fetchFn = undiciFetch || fetch;
+      const res = await fetchFn("https://api.x.com/2/oauth2/token", {
         method: "POST",
         headers,
         body: bodyParams.toString(),
         signal: AbortSignal.timeout(DEFAULT_API_TIMEOUT_MS),
+        ...(undiciFetch ? { dispatcher: this._getRestAgent() || undefined } : {}),
       });
 
       const text = await res.text();
@@ -427,23 +603,48 @@ class XApiClient {
   }
 
   _formatApiError(err) {
-    if (!(err instanceof ApiError)) return err;
+    if (!(err instanceof ApiError)) {
+      if (err && typeof err === "object" && isTransientXApiError(err)) {
+        err.transient = true;
+      }
+      return err;
+    }
     const data = err.data;
-    const detail =
+    const status = err.status;
+    const transient = isTransientXApiError(err);
+
+    let detail =
       (data && typeof data === "object" && (data.detail || data.title || data.error)) ||
       err.message;
+
+    if (status === 522) {
+      detail = "Cloudflare เชื่อมต่อเซิร์ฟเวอร์ X เกินเวลาชั่วคราว (522)";
+    } else if (status >= 520 && status <= 524) {
+      detail = `Cloudflare/X ขัดข้องชั่วคราว (${status})`;
+    } else if (
+      status >= 500 &&
+      status <= 504 &&
+      (!detail || /<none>|<html|<!doctype/i.test(String(detail)))
+    ) {
+      detail = `เซิร์ฟเวอร์ X ขัดข้องชั่วคราว (${status})`;
+    } else if (status === 0 && isTimeoutError(err)) {
+      detail = "เชื่อมต่อ X API เกินเวลา (Timeout)";
+    }
+
     const extra =
       data && typeof data === "object" && Array.isArray(data.errors)
         ? ` ${JSON.stringify(data.errors).slice(0, 400)}`
         : "";
-    const wrapped = new Error(`X API Error (${err.status}): ${detail}${extra}`);
-    wrapped.status = err.status;
+    const wrapped = new Error(`X API Error (${status}): ${detail}${extra}`);
+    wrapped.status = status;
+    wrapped.transient = transient;
+    wrapped.code = extractErrorCode(err) || undefined;
     wrapped.body = data;
     wrapped.headers = err.headers;
     return wrapped;
   }
 
-  async _callSdk(bucket, fn, retried = false) {
+  async _callSdk(bucket, fn, { authRefreshed = false, attempt = 0 } = {}) {
     if (this.hasOAuth2() && !this.oauth2AccessToken && this.oauth2RefreshToken) {
       await this.refreshOAuth2Token();
     }
@@ -458,9 +659,9 @@ class XApiClient {
     } catch (err) {
       const status = err && typeof err.status === "number" ? err.status : 0;
 
-      if (status === 401 && this.hasOAuth2() && this.oauth2RefreshToken && !retried) {
+      if (status === 401 && this.hasOAuth2() && this.oauth2RefreshToken && !authRefreshed) {
         await this.refreshOAuth2Token();
-        return this._callSdk(bucket, fn, true);
+        return this._callSdk(bucket, fn, { authRefreshed: true, attempt });
       }
 
       if (status === 429) {
@@ -480,6 +681,19 @@ class XApiClient {
         };
       }
 
+      // ลองใหม่เฉพาะคำสั่งอ่านข้อมูล (GET) เมื่อเจอปัญหาเครือข่าย/Timeout/Cloudflare 5xx-52x ชั่วคราว
+      // ไม่ลองซ้ำสำหรับ 429, 402, 4xx หรือคำสั่งส่งข้อความ/อัปโหลด (กันส่งซ้ำหาลูกค้า)
+      if (
+        RETRYABLE_READ_BUCKETS.has(bucket) &&
+        isTransientXApiError(err) &&
+        attempt < MAX_TRANSIENT_READ_RETRIES
+      ) {
+        const delayMs =
+          TRANSIENT_RETRY_BASE_MS * Math.pow(2, attempt) + Math.floor(Math.random() * 500);
+        await sleep(delayMs);
+        return this._callSdk(bucket, fn, { authRefreshed, attempt: attempt + 1 });
+      }
+
       throw this._formatApiError(err);
     }
   }
@@ -493,7 +707,7 @@ class XApiClient {
     }
     const stream = await this.xdk.stream.activity({
       autoReconnect: false,
-      idleTimeoutMs: 65_000,
+      idleTimeoutMs: 90_000,
       ...options,
     });
     // ลบ default error listener ของ XDK ที่ชอบพิมพ์ stack trace ยาวๆ ("Stream error: TypeError: terminated ...")
@@ -897,4 +1111,4 @@ class XApiClient {
   }
 }
 
-module.exports = { XApiClient, parseRateLimitHeaders };
+module.exports = { XApiClient, parseRateLimitHeaders, isTransientXApiError, extractErrorCode };

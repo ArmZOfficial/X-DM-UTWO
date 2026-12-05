@@ -12,7 +12,12 @@ const {
   SlashCommandBuilder,
   MessageFlags,
 } = require("discord.js");
-const { XApiClient, parseRateLimitHeaders } = require("./xApi");
+const {
+  XApiClient,
+  parseRateLimitHeaders,
+  isTransientXApiError,
+  extractErrorCode,
+} = require("./xApi");
 const { XChatEngine } = require("./xChat");
 const { StateStore } = require("./store");
 const {
@@ -142,6 +147,7 @@ let activeGuild = null;
 let chatPollCooldownUntil = 0;
 let chatEventsCooldownUntil = 0;
 let consecutiveRateLimits = 0;
+let consecutiveTransientPollErrors = 0;
 let lastRateLimitReason = "";
 let activeStream = null;
 let activeStreamAbort = null;
@@ -781,6 +787,7 @@ async function pollXChat(guild) {
   }
 
   isPolling = true;
+  let nextPollDelayOverrideMs = null;
   if (instantSyncTimer) {
     clearTimeout(instantSyncTimer);
     instantSyncTimer = null;
@@ -797,6 +804,7 @@ async function pollXChat(guild) {
     }
 
     consecutiveRateLimits = 0;
+    consecutiveTransientPollErrors = 0;
     lastRateLimitReason = "";
 
     // ถ้าโควต้า X API เหลือ <= 1 ครั้ง ให้พักรอถึงเวลารีเซ็ตล่วงหน้า จะได้ไม่ชน 429
@@ -948,6 +956,19 @@ async function pollXChat(guild) {
       console.error(
         `[UTWO-DM] เครดิต X API หมด (402 Payment Required) — พักการดึงแชทถึง ${resumeStr} กรุณาเติมเครดิตที่ https://console.x.com`
       );
+    } else if (isTransientXApiError(err)) {
+      consecutiveTransientPollErrors += 1;
+      const effectivePollMs = getEffectivePollIntervalSec() * 1000;
+      const retryDelayMs = Math.min(
+        15_000 * Math.pow(2, consecutiveTransientPollErrors - 1),
+        effectivePollMs
+      );
+      nextPollDelayOverrideMs = retryDelayMs;
+      const waitSec = Math.ceil(retryDelayMs / 1000);
+      lastPollStatus = `X API ขัดข้องชั่วคราว (${err.status || "timeout"}) — ลองใหม่ใน ${waitSec} วิ`;
+      console.warn(
+        `[UTWO-DM] เช็ก X Chat ไม่สำเร็จชั่วคราว (${err.message}) — ลองใหม่ใน ${waitSec} วิ`
+      );
     } else {
       lastPollStatus = `Error: ${err.message}`;
       console.error("[UTWO-DM] เกิดข้อผิดพลาดตอนเช็ก X Chat:", err.message);
@@ -962,7 +983,7 @@ async function pollXChat(guild) {
         pendingSyncAfterCooldown = false;
         scheduleNextPoll(INSTANT_SYNC_DEBOUNCE_MS);
       } else {
-        scheduleNextPoll();
+        scheduleNextPoll(nextPollDelayOverrideMs);
       }
     }
   }
@@ -1460,7 +1481,14 @@ async function syncSingleConversation(guild, conversationId) {
       store.markManyProcessed(allIds);
     }
   } catch (err) {
-    console.error(`[UTWO-DM] ดึงแชทเฉพาะห้อง (${convId}) ไม่สำเร็จ:`, err.message);
+    if (isTransientXApiError(err)) {
+      console.warn(
+        `[UTWO-DM] ดึงแชทเฉพาะห้อง (${convId}) ไม่สำเร็จชั่วคราว (${err.message}) — สั่งซิงก์สำรองอัตโนมัติ`
+      );
+      triggerInstantSync("retry:single_conv");
+    } else {
+      console.error(`[UTWO-DM] ดึงแชทเฉพาะห้อง (${convId}) ไม่สำเร็จ:`, err.message);
+    }
   } finally {
     singleConvInFlight.delete(convId);
   }
@@ -1646,17 +1674,29 @@ function startActivityStream() {
   let consecutiveServerDisconnects = 0;
   let lastServerDisconnectAt = 0;
 
-  const scheduleReconnect = (delayMs, reasonLabel = "", aliveMs = 0) => {
+  const scheduleReconnect = (
+    delayMs,
+    reasonLabel = "",
+    aliveMs = 0,
+    { routineRotation = false } = {}
+  ) => {
     if (streamStopped || isShuttingDown) return;
     if (streamReconnectTimer) clearTimeout(streamReconnectTimer);
-    const jitter = Math.floor(Math.random() * 2000);
+    const jitter = Math.floor(Math.random() * (routineRotation ? 1500 : 2000));
     const finalDelay = Math.max(2000, delayMs + jitter);
     streamReconnectCount += 1;
     if (reasonLabel) {
       const uptimeNote = aliveMs >= 1000 ? ` · ออนไลน์มา ${formatDurationTh(aliveMs)}` : "";
-      console.warn(
-        `[UTWO-DM] X Activity Stream หลุดการเชื่อมต่อ (${reasonLabel}${uptimeNote}) — เชื่อมใหม่ใน ${Math.ceil(finalDelay / 1000)} วิ`
-      );
+      const waitSec = Math.ceil(finalDelay / 1000);
+      if (routineRotation && aliveMs >= 10 * 60 * 1000) {
+        console.log(
+          `[UTWO-DM] X Activity Stream รีเฟรชการเชื่อมต่อตามรอบ (${reasonLabel}${uptimeNote}) — เชื่อมต่อใหม่ใน ${waitSec} วิ`
+        );
+      } else {
+        console.warn(
+          `[UTWO-DM] X Activity Stream หลุดการเชื่อมต่อ (${reasonLabel}${uptimeNote}) — เชื่อมใหม่ใน ${waitSec} วิ`
+        );
+      }
     }
     streamReconnectTimer = setTimeout(() => {
       streamReconnectTimer = null;
@@ -1664,16 +1704,45 @@ function startActivityStream() {
     }, finalDelay);
   };
 
+  const isRoutineEdgeSocketClose = (err) => {
+    const code = extractErrorCode(err);
+    return code === "HPE_INVALID_EOF_STATE" || code === "UND_ERR_SOCKET";
+  };
+
   const formatStreamErr = (err) => {
     if (!err) return "unknown error";
+    const status = typeof err.status === "number" ? err.status : 0;
+    if (status === 522) {
+      return "Cloudflare เชื่อมต่อเซิร์ฟเวอร์ X เกินเวลาชั่วคราว (HTTP 522)";
+    }
+    if (status >= 520 && status <= 524) {
+      return `Cloudflare/X ขัดข้องชั่วคราว (HTTP ${status})`;
+    }
+    if (status >= 500 && status <= 504) {
+      return `เซิร์ฟเวอร์ X ขัดข้องชั่วคราว (HTTP ${status})`;
+    }
     const base = err.message || String(err);
-    const causeCode = err.cause && err.cause.code;
+    const causeCode = extractErrorCode(err);
     const causeMsg = err.cause && err.cause.message;
+    if (causeCode === "HPE_INVALID_EOF_STATE") {
+      return "เซิร์ฟเวอร์ X/Cloudflare รีเฟรชการเชื่อมต่อ (HPE_INVALID_EOF_STATE)";
+    }
     if (causeCode === "UND_ERR_SOCKET") {
-      return "เซิร์ฟเวอร์รีเฟรชซ็อกเก็ต (UND_ERR_SOCKET)";
+      return "เซิร์ฟเวอร์ X/Cloudflare รีเฟรชซ็อกเก็ต (UND_ERR_SOCKET)";
     }
     if (causeCode === "ECONNRESET") {
       return "การเชื่อมต่อถูกรีเซ็ต (ECONNRESET)";
+    }
+    if (
+      causeCode === "UND_ERR_HEADERS_TIMEOUT" ||
+      causeCode === "UND_ERR_CONNECT_TIMEOUT" ||
+      causeCode === "REQUEST_TIMEOUT"
+    ) {
+      return `เชื่อมต่อ X Activity Stream เกินเวลา (${causeCode})`;
+    }
+    if (err.name === "StreamIdleTimeoutError" || /No data or keep-alive/i.test(base)) {
+      const sec = Math.round((err.idleTimeoutMs || 90_000) / 1000);
+      return `ไม่ได้รับ heartbeat จาก X เกิน ${sec} วิ`;
     }
     const cause = causeCode || causeMsg ? ` (${causeCode || causeMsg})` : "";
     return `${base}${cause}`;
@@ -1690,9 +1759,11 @@ function startActivityStream() {
     activeStreamAbort = streamAbort;
     let handshakeTimer = setTimeout(() => {
       if (!connectedAt) {
-        streamAbort.abort(new Error("เชื่อมต่อเกิน 35 วินาที (connect timeout)"));
+        const te = new Error("เชื่อมต่อเกิน 45 วินาที (connect timeout)");
+        te.code = "REQUEST_TIMEOUT";
+        streamAbort.abort(te);
       }
-    }, 35_000);
+    }, 45_000);
 
     const clearHandshakeTimer = () => {
       if (handshakeTimer) {
@@ -1701,7 +1772,11 @@ function startActivityStream() {
       }
     };
 
-    const finishConnection = (reasonLabel, customDelayMs = null) => {
+    const finishConnection = (
+      reasonLabel,
+      customDelayMs = null,
+      { routineEdgeClose = false } = {}
+    ) => {
       if (closed) return;
       closed = true;
       clearHandshakeTimer();
@@ -1744,7 +1819,8 @@ function startActivityStream() {
       if (streamStopped || isShuttingDown) return;
 
       const effectiveReason =
-        lastServerDisconnect && (!reasonLabel || reasonLabel === "Connection closed")
+        lastServerDisconnect &&
+        (!reasonLabel || reasonLabel === "Connection closed" || routineEdgeClose)
           ? lastServerDisconnect
           : reasonLabel;
 
@@ -1771,19 +1847,21 @@ function startActivityStream() {
 
       // รีเซ็ต backoff เฉพาะเมื่อเชื่อมต่อเสถียรเกิน 60 วินาทีเท่านั้น กันลูปเด้งรัวๆ
       if (aliveMs >= 60_000) {
-        backoffMs = 5_000;
+        backoffMs = routineEdgeClose ? 3_000 : 5_000;
         consecutiveServerDisconnects = 0;
       } else {
-        backoffMs = Math.min(backoffMs * 2, 120_000);
+        backoffMs = Math.min(Math.max(backoffMs, 5_000) * 2, 120_000);
       }
 
-      scheduleReconnect(backoffMs, effectiveReason, aliveMs);
+      scheduleReconnect(backoffMs, effectiveReason, aliveMs, {
+        routineRotation: routineEdgeClose && aliveMs >= 60_000,
+      });
     };
 
     try {
       const stream = await xApi.openActivityStream({
         autoReconnect: false,
-        idleTimeoutMs: 65_000,
+        idleTimeoutMs: 90_000,
         signal: streamAbort.signal,
       });
       clearHandshakeTimer();
@@ -1839,7 +1917,9 @@ function startActivityStream() {
 
       stream.on("error", (payload) => {
         const err = (payload && payload.error) || payload;
-        finishConnection(formatStreamErr(err));
+        finishConnection(formatStreamErr(err), null, {
+          routineEdgeClose: isRoutineEdgeSocketClose(err),
+        });
       });
 
       stream.on("close", (payload) => {
@@ -1850,7 +1930,9 @@ function startActivityStream() {
 
       // กัน race condition กรณี stream หลุด/ปิดก่อนติด listener เสร็จ
       if (stream.terminalError) {
-        finishConnection(formatStreamErr(stream.terminalError));
+        finishConnection(formatStreamErr(stream.terminalError), null, {
+          routineEdgeClose: isRoutineEdgeSocketClose(stream.terminalError),
+        });
       } else if (stream.hasEnded || stream.isClosed) {
         finishConnection("การเชื่อมต่อถูกปิดทันทีหลังเชื่อมต่อ");
       }
@@ -1873,7 +1955,7 @@ function startActivityStream() {
       console.error(
         `[UTWO-DM] เชื่อมต่อ X Activity Stream ไม่สำเร็จ${status ? ` (${status})` : ""}: ${formatStreamErr(err)}`
       );
-      finishConnection(status ? `HTTP ${status}` : formatStreamErr(err));
+      finishConnection(formatStreamErr(err));
     }
   };
 

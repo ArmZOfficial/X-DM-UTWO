@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const { Client, OAuth1, ApiError, HttpClient } = require("@xdevplatform/xdk");
 
 let undiciFetch = null;
@@ -137,6 +138,8 @@ function inferBucketFromUrl(url) {
   const s = String(url || "");
   if (s.includes("/2/chat/conversations") && s.includes("/events")) return "events";
   if (s.includes("/2/chat/conversations") && s.includes("/messages")) return "send_message";
+  if (s.includes("/2/chat/conversations") && s.includes("/keys")) return "conversation_keys";
+  if (s.includes("/2/chat/message_requests")) return "message_requests";
   if (s.includes("/2/chat/conversations")) return "conversations";
   if (s.includes("/2/chat/media/upload")) return "media_upload";
   if (s.includes("/2/chat/media/")) return "media_download";
@@ -191,6 +194,7 @@ const TRANSIENT_HTTP_STATUSES = new Set([500, 502, 503, 504, 520, 521, 522, 523,
 const RETRYABLE_READ_BUCKETS = new Set([
   "conversations",
   "events",
+  "message_requests",
   "users",
   "public_keys",
   "usage_credits",
@@ -771,6 +775,29 @@ class XApiClient {
     return normalizeUser(res.data.data);
   }
 
+  async getUserChatCapability(userId) {
+    const res = await this._callSdk("users", (sdk) =>
+      sdk.users.getById(String(userId), {
+        userFields: ["receives_your_chat", "receives_your_dm"],
+      })
+    );
+    if (res.rateLimited) {
+      return {
+        rateLimited: true,
+        rateLimit: res.rateLimit,
+        receivesYourChat: null,
+        receivesYourDm: null,
+      };
+    }
+    const d = (res.data && res.data.data) || {};
+    return {
+      rateLimited: false,
+      rateLimit: res.rateLimit,
+      receivesYourChat: d.receivesYourChat ?? d.receives_your_chat ?? null,
+      receivesYourDm: d.receivesYourDm ?? d.receives_your_dm ?? null,
+    };
+  }
+
   async getUserPublicKeys(userId, includeJuicebox = false) {
     // ใช้ raw: true เพื่อให้โครงสร้าง JSON ของ juicebox_config ยังคงคีย์ snake_case ตรงตามที่ WASM chat-xdk คาดหวัง
     const res = await this._callSdk("public_keys", async (sdk) => {
@@ -866,6 +893,81 @@ class XApiClient {
     };
   }
 
+  async getChatMessageRequest(conversationId) {
+    const convHyphen = String(conversationId).replaceAll(":", "-");
+    try {
+      const res = await this._callSdk("message_requests", (sdk) =>
+        sdk.chat.getMessageRequest(convHyphen, {
+          chatMessageRequestDetailFields: [
+            "conversation_id",
+            "conversation_key_events",
+            "message_events",
+            "message_request_state",
+            "participant_id",
+          ],
+        })
+      );
+
+      if (res.rateLimited) {
+        return {
+          rateLimited: true,
+          notFound: false,
+          events: [],
+          keyEvents: [],
+          rateLimit: res.rateLimit,
+        };
+      }
+
+      const d = (res.data && res.data.data) || {};
+      const rawEvents = d.messageEvents || d.message_events;
+      const rawKeyEvents = d.conversationKeyEvents || d.conversation_key_events;
+      return {
+        rateLimited: false,
+        notFound: false,
+        events: Array.isArray(rawEvents) ? rawEvents : [],
+        keyEvents: Array.isArray(rawKeyEvents) ? rawKeyEvents : [],
+        messageRequestState: d.messageRequestState || d.message_request_state || null,
+        rateLimit: res.rateLimit,
+      };
+    } catch (err) {
+      if (err && err.status === 404) {
+        return {
+          rateLimited: false,
+          notFound: true,
+          events: [],
+          keyEvents: [],
+          rateLimit: null,
+        };
+      }
+      throw err;
+    }
+  }
+
+  async addConversationKeys(conversationOrPeerId, prepared) {
+    const targetId = String(conversationOrPeerId || "").trim();
+    const body = {
+      conversationKeyVersion: String(prepared.conversationKeyVersion),
+      conversationParticipantKeys: prepared.conversationParticipantKeys,
+    };
+    if (Array.isArray(prepared.actionSignatures) && prepared.actionSignatures.length > 0) {
+      body.actionSignatures = prepared.actionSignatures;
+    }
+
+    const res = await this._callSdk("conversation_keys", (sdk) =>
+      sdk.chat.addConversationKeys(targetId, body)
+    );
+
+    if (res.rateLimited) {
+      throw this._makeRateLimitError(
+        "X API Rate Limit (429) ตอนสร้างคีย์ห้องแชท — กรุณารอสักครู่แล้วลองส่งใหม่",
+        res.rateLimit
+      );
+    }
+
+    const data = res.data && res.data.data ? res.data.data : res.data;
+    return data || {};
+  }
+
   async sendChatMessage(conversationId, payload) {
     const convHyphen = String(conversationId).replaceAll(":", "-");
     const body = {
@@ -890,6 +992,36 @@ class XApiClient {
 
     const data = res.data && res.data.data ? res.data.data : res.data;
     return normalizeSentPayload(data);
+  }
+
+  async sendPlaintextChatMessage(conversationId, text, messageId = null) {
+    const convHyphen = String(conversationId).replaceAll(":", "-");
+    const msgId = messageId || crypto.randomUUID();
+    const body = {
+      messageId: msgId,
+      content: {
+        message: {
+          text: String(text || ""),
+        },
+      },
+    };
+
+    const res = await this._callSdk("send_message", (sdk) =>
+      sdk.chat.sendMessage(convHyphen, body)
+    );
+
+    if (res.rateLimited) {
+      throw this._makeRateLimitError(
+        "X API Rate Limit (429) — กรุณารอสักครู่แล้วลองส่งใหม่",
+        res.rateLimit
+      );
+    }
+
+    const data = res.data && res.data.data ? res.data.data : res.data;
+    return {
+      messageId: msgId,
+      apiRes: normalizeSentPayload(data),
+    };
   }
 
   // ================= X Chat Encrypted Media (/2/chat/media/...) =================
